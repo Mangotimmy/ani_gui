@@ -8,6 +8,7 @@ import AnimeCard from './components/AnimeCard';
 import MarqueeTicker from './components/animata/MarqueeTicker';
 import { getDayRange, fetchSchedule, getMaxAiredCap } from './utils/schedule';
 import { getPlatformInfo } from './utils/platform';
+import { fetchJsonWithRetry } from './utils/fetchWithRetry';
 
 // Code-split heavy modals to eliminate main-thread evaluation on boot and minimize INP latency
 const DetailModal = React.lazy(() => import('./components/DetailModal'));
@@ -180,7 +181,7 @@ export default function App() {
     setCurrentLang(langCode);
   };
 
-const HOME_CACHE_KEY = 'aniflix_home_cache_v2';
+const HOME_CACHE_KEY = 'aniflix_home_cache_v3';
 
 function getHomeCache(key) {
   if (typeof window === 'undefined') return [];
@@ -327,7 +328,7 @@ function hasHomeCache() {
   const loadMoreSentinelRef = useRef(null);
 
   const getCarouselPageUrl = useCallback((category, pageNum, seasonYear = CURRENT_YEAR, seasonName = 'FALL') => {
-    if (category === 'trending') return `/api/popular-now?page=${pageNum}&perPage=50`;
+    if (category === 'trending') return `/api/trending?page=${pageNum}&perPage=50`;
     if (category === 'topRated') return `/api/top-rated?page=${pageNum}&perPage=50`;
     if (category === 'popular') return `/api/popular?page=${pageNum}&perPage=50`;
     if (category === 'upcoming') return `/api/upcoming?page=${pageNum}&perPage=50`;
@@ -769,34 +770,49 @@ function hasHomeCache() {
         const m = now.getMonth() + 1;
         const currentSeason = (m >= 1 && m <= 3) ? 'WINTER' : (m >= 4 && m <= 6) ? 'SPRING' : (m >= 7 && m <= 9) ? 'SUMMER' : 'FALL';
 
-        // Fetch all 7 categories + this season catalog simultaneously in parallel (NO waterfall delay!)
-        const [trendRes, popRes, topRes, actRes, fanRes, upRes, seasonRes, thisSeasonData] = await Promise.all([
-          fetch('/api/popular-now?perPage=50').then(r => r.json()).catch(() => ({ success: false })),
-          fetch('/api/popular?perPage=50').then(r => r.json()).catch(() => ({ success: false })),
-          fetch('/api/top-rated?perPage=50').then(r => r.json()).catch(() => ({ success: false })),
-          fetch('/api/genre/Action?perPage=50').then(r => r.json()).catch(() => ({ success: false })),
-          fetch('/api/genre/Fantasy?perPage=50').then(r => r.json()).catch(() => ({ success: false })),
-          fetch('/api/upcoming?perPage=50').then(r => r.json()).catch(() => ({ success: false })),
-          fetch('/api/catalog/current-season').then(r => r.json()).catch(() => ({ success: false })),
-          fetch(`/api/catalog?year=${currentYear}&season=${currentSeason}&perPage=50`).then(r => r.json()).catch(() => ({ success: false }))
+        const safeFetch = (url) =>
+          fetchJsonWithRetry(url, {}, { retries: 1, retryDelayMs: 800, requireSuccess: true })
+            .catch(() => ({ success: false }));
+
+        // Wave 1: Above-the-fold primary data (avoids 10-request AniList rate-limit spike on boot)
+        const [trendRes, seasonRes, thisSeasonData] = await Promise.all([
+          safeFetch('/api/trending?perPage=50'),
+          safeFetch('/api/catalog/current-season'),
+          safeFetch(`/api/catalog?year=${currentYear}&season=${currentSeason}&perPage=50`)
         ]);
 
         const newCache = {};
-        if (trendRes.success && trendRes.data) { setTrending(trendRes.data); newCache.trending = trendRes.data; }
-        if (popRes.success && popRes.data) { setPopular(popRes.data); newCache.popular = popRes.data; }
-        if (topRes.success && topRes.data) { setTopRated(topRes.data); newCache.topRated = topRes.data; }
-        if (actRes.success && actRes.data) { setActionAnimes(actRes.data); newCache.actionAnimes = actRes.data; }
-        if (fanRes.success && fanRes.data) { setFantasyAnimes(fanRes.data); newCache.fantasyAnimes = fanRes.data; }
-        if (upRes.success && upRes.data) { setUpcoming(upRes.data); newCache.upcoming = upRes.data; }
-        if (thisSeasonData.success && Array.isArray(thisSeasonData.media)) {
+        if (trendRes.success && Array.isArray(trendRes.data) && trendRes.data.length > 0) {
+          setTrending(trendRes.data);
+          newCache.trending = trendRes.data;
+        }
+        if (thisSeasonData.success && Array.isArray(thisSeasonData.media) && thisSeasonData.media.length > 0) {
           setThisSeasonAnimes(thisSeasonData.media);
           newCache.thisSeasonAnimes = thisSeasonData.media;
         }
-
         if (seasonRes && seasonRes.success) {
           setCurrentSeasonInfo({ year: seasonRes.year, season: seasonRes.season, label: seasonRes.label });
           setCatalogYear(seasonRes.year);
         }
+
+        // Unblock initial render as soon as above-the-fold shelves arrive
+        setIsLoading(false);
+
+        // Wave 2: Secondary shelves staggered slightly to stay well within AniList rate limits
+        await new Promise((r) => setTimeout(r, 250));
+        const [popRes, topRes, upRes, actRes, fanRes] = await Promise.all([
+          safeFetch('/api/popular?perPage=50'),
+          safeFetch('/api/top-rated?perPage=50'),
+          safeFetch('/api/upcoming?perPage=50'),
+          safeFetch('/api/genre/Action?perPage=50'),
+          safeFetch('/api/genre/Fantasy?perPage=50')
+        ]);
+
+        if (popRes.success && Array.isArray(popRes.data) && popRes.data.length > 0) { setPopular(popRes.data); newCache.popular = popRes.data; }
+        if (topRes.success && Array.isArray(topRes.data) && topRes.data.length > 0) { setTopRated(topRes.data); newCache.topRated = topRes.data; }
+        if (actRes.success && Array.isArray(actRes.data) && actRes.data.length > 0) { setActionAnimes(actRes.data); newCache.actionAnimes = actRes.data; }
+        if (fanRes.success && Array.isArray(fanRes.data) && fanRes.data.length > 0) { setFantasyAnimes(fanRes.data); newCache.fantasyAnimes = fanRes.data; }
+        if (upRes.success && Array.isArray(upRes.data) && upRes.data.length > 0) { setUpcoming(upRes.data); newCache.upcoming = upRes.data; }
 
         try {
           if (Object.keys(newCache).length > 0) {
@@ -889,7 +905,7 @@ function hasHomeCache() {
         paginationPrefetchRef.current.delete(url);
       }
       if (!res) {
-        res = await fetch(url).then(r => r.json());
+        res = await fetchJsonWithRetry(url, {}, { retries: 1, retryDelayMs: 800, requireSuccess: true });
       }
       if (res?.success && Array.isArray(res.media)) {
         if (append) {
@@ -2100,7 +2116,7 @@ function hasHomeCache() {
           <div className="pt-24 px-4 md:px-12">
             {(() => {
               const catMap = {
-                trending: { title: t('trendingNow'), icon: Flame, list: filteredTrending, key: 'trending', color: 'text-amber-400' },
+                trending: { title: t('trending'), icon: Flame, list: filteredTrending, key: 'trending', color: 'text-amber-400' },
                 'top-rated': { title: t('highScoreClassics'), icon: Trophy, list: filteredTopRated, key: 'topRated', color: 'text-yellow-400' },
                 Action: { title: t('actionCarousel'), icon: Swords, list: filteredAction, key: 'action', color: 'text-rose-400' },
                 Fantasy: { title: t('fantasyCarousel'), icon: Sparkles, list: filteredFantasy, key: 'fantasy', color: 'text-purple-400' },
@@ -2252,11 +2268,11 @@ function hasHomeCache() {
                   />
                 )}
 
-                {/* 3. Trending Now */}
+                {/* 3. Trending Now (TRENDING_DESC — 熱門新番) */}
                 {activeTab === 'home' && (
                   <AnimeCarousel
-                    title={t('trendingNow')}
-                    subtitle={t('trendingNowSub')}
+                    title={t('trending')}
+                    subtitle={currentLang.startsWith('zh') ? '目前最受討論的當季熱門新番' : 'Currently trending anime right now'}
                     icon={Flame}
                     animes={filteredTrending}
                     currentLang={currentLang}
@@ -2268,6 +2284,25 @@ function hasHomeCache() {
                     onLoadMore={() => handleLoadMoreCarousel('trending')}
                     isLoadingMore={Boolean(carouselLoadingMore.trending)}
                     hasMore={Boolean(carouselHasMore.trending)}
+                  />
+                )}
+
+                {/* 3b. All-Time Most Popular (POPULARITY_DESC — 人氣熱播) */}
+                {activeTab === 'home' && popular.length > 0 && (
+                  <AnimeCarousel
+                    title={t('trendingNow')}
+                    subtitle={t('trendingNowSub')}
+                    icon={Star}
+                    animes={filterAnimeList(popular)}
+                    currentLang={currentLang}
+                    onPlay={handlePlay}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                    onLoadMore={() => handleLoadMoreCarousel('popular')}
+                    isLoadingMore={Boolean(carouselLoadingMore.popular)}
+                    hasMore={Boolean(carouselHasMore.popular)}
                   />
                 )}
 
@@ -2351,8 +2386,8 @@ function hasHomeCache() {
       </main>
 
       {/* Footer */}
-      <footer className="border-t border-zinc-800/80 py-6 px-4 md:px-12 text-center text-xs text-zinc-500">
-        <p>AniFlix • Powered by ani-cli, yt-dlp, aria2c, and AniList</p>
+      <footer className="border-t border-zinc-800/80 pt-6 pb-[calc(4.5rem+env(safe-area-inset-bottom))] sm:pb-6 px-4 md:px-12 text-center text-xs text-zinc-500">
+        <p>AniFlix • Powered by AllAnime (ani-cli), 5dm, Bahamut, yt-dlp, aria2c, and AniList</p>
       </footer>
 
       {/* Modals & Overlays */}

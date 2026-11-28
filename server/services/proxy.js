@@ -109,6 +109,13 @@ export async function handleProxyStream(req, res) {
       'Accept': '*/*'
     };
 
+    try {
+      const origin = new URL(referer).origin;
+      if (origin && origin !== 'null') {
+        headers['Origin'] = origin;
+      }
+    } catch {}
+
     if (req.query.cookies) {
       headers['Cookie'] = req.query.cookies;
     }

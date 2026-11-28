@@ -71,9 +71,20 @@ export function sendAnimeNotification({ title, body, icon, animeId, episode, cat
     read: false
   };
 
-  // 1. In-app notification center (always)
+  // 1. In-app notification center (always) — deduplicate identical anime+episode+category within 24h
   try {
     const existing = getStoredNotifications();
+    const now = Date.now();
+    const isDuplicate = animeId && episode && existing.some(
+      (n) =>
+        String(n.animeId) === String(animeId) &&
+        Number(n.episode) === Number(episode) &&
+        n.category === category &&
+        (now - (n.timestamp || 0)) < 24 * 60 * 60 * 1000
+    );
+    if (isDuplicate) {
+      return null;
+    }
     const updated = [notificationItem, ...existing].slice(0, 50);
     localStorage.setItem(NOTIFICATIONS_STORAGE_KEY, JSON.stringify(updated));
     window.dispatchEvent(new CustomEvent('aniflix:notification', { detail: notificationItem }));
@@ -210,11 +221,15 @@ function saveNotifiedMap(map) {
  * was frozen at the moment the user favorited the show — so it almost never fired.
  * Favorites only (per product decision), 48h window, deduped per anime+episode.
  */
+let isCheckingAiring = false;
+
 export async function checkFavoritesForNewAiring(favorites = []) {
+  if (isCheckingAiring) return 0;
   if (!Array.isArray(favorites) || favorites.length === 0) return 0;
   const ids = Array.from(new Set(favorites.map(f => f && f.id).filter(Boolean))).slice(0, 100);
   if (ids.length === 0) return 0;
 
+  isCheckingAiring = true;
   const notifiedMap = loadNotifiedMap();
   let created = 0;
 
@@ -228,8 +243,12 @@ export async function checkFavoritesForNewAiring(favorites = []) {
       if (!row?.animeId || !row?.episode) continue;
       const key = `${row.animeId}-ep${row.episode}`;
       if (notifiedMap[key]) continue;
+      // Record key immediately before dispatching so no re-entrant check can duplicate it
+      notifiedMap[key] = Date.now();
+      saveNotifiedMap(notifiedMap);
+
       const media = row.media || favoriteById.get(String(row.animeId)) || null;
-      sendAnimeNotification({
+      const sent = sendAnimeNotification({
         title: `🎬《${titleForNotification(media)}》第 ${row.episode} 集已開播！`,
         body: '您收藏的動漫有新集數上線，點擊立即觀看。',
         icon: getAnimeCoverUrl(media) || '/icon.png',
@@ -237,14 +256,14 @@ export async function checkFavoritesForNewAiring(favorites = []) {
         episode: row.episode,
         category: 'airing'
       });
-      notifiedMap[key] = Date.now();
-      created++;
+      if (sent) created++;
     }
   } catch (err) {
     console.warn('Airing notification check failed:', err?.message || err);
+  } finally {
+    isCheckingAiring = false;
   }
 
-  if (created > 0) saveNotifiedMap(notifiedMap);
   return created;
 }
 

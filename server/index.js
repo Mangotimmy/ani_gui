@@ -69,7 +69,8 @@ const DEFAULT_SETTINGS = {
   enableUpscale: false,        // false = disable AI upscaling (prevents 98% 3D load on iGPU)
   enableBackdropBlur: false,   // false = low-power UI background without GPU blur
   mpvProfile: 'igpu',          // 'igpu' | 'high-quality'
-  uiScale: 1.0                 // UI scale factor (0.8 - 1.5)
+  uiScale: 1.0,                // UI scale factor (0.8 - 1.5)
+  bahamutCookie: ''            // Optional user-provided BAHAENUR cookie for ani.gamer.com.tw VIP 1080p
 };
 
 let inMemorySettings = { ...DEFAULT_SETTINGS };
@@ -579,8 +580,10 @@ app.post('/api/stream', async (req, res) => {
       anilistId, 
       season = 1, 
       synonyms = [],
-      trailer = null
+      trailer = null,
+      lang = 'zh-TW'
     } = req.body;
+    const appSettings = getAppSettings();
     const streamData = await resolveStream({ 
       animeTitle, 
       candidates, 
@@ -593,7 +596,9 @@ app.post('/api/stream', async (req, res) => {
       anilistId, 
       season, 
       synonyms,
-      trailer
+      trailer,
+      lang,
+      bahamutCookie: appSettings.bahamutCookie || ''
     });
     if (!streamData || streamData.success === false) {
       return res.status(200).json({
@@ -1153,7 +1158,7 @@ app.get('/api/settings', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { downloadDir, gpuProfile, enableUpscale, enableBackdropBlur, mpvProfile, uiScale } = req.body;
+  const { downloadDir, gpuProfile, enableUpscale, enableBackdropBlur, mpvProfile, uiScale, bahamutCookie } = req.body;
   if (downloadDir) {
     downloadManager.setDownloadDir(downloadDir);
   }
@@ -1163,7 +1168,8 @@ app.post('/api/settings', (req, res) => {
     ...(enableUpscale !== undefined ? { enableUpscale } : {}),
     ...(enableBackdropBlur !== undefined ? { enableBackdropBlur } : {}),
     ...(mpvProfile !== undefined ? { mpvProfile } : {}),
-    ...(uiScale !== undefined ? { uiScale: Math.max(0.6, Math.min(2.0, Number(uiScale) || 1.0)) } : {})
+    ...(uiScale !== undefined ? { uiScale: Math.max(0.6, Math.min(2.0, Number(uiScale) || 1.0)) } : {}),
+    ...(bahamutCookie !== undefined ? { bahamutCookie: String(bahamutCookie || '').trim() } : {})
   });
   res.json({ success: true, ...updated });
 });

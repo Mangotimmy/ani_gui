@@ -261,6 +261,33 @@ export default function SettingsModal({
   const [activeTab, setActiveTab] = useState(initialTab || 'content'); // 'content' | 'architecture' | 'gpu' | 'plugins' | 'downloads' | 'backup' | 'keyboard'
   const [downloadDir, setDownloadDir] = useState(currentDir || '');
   const [saved, setSaved] = useState(false);
+  const [bahamutCookie, setBahamutCookie] = useState('');
+  const [bahamutSaved, setBahamutSaved] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    fetch('/api/settings')
+      .then(r => r.json())
+      .then(d => {
+        if (d?.success && typeof d.bahamutCookie === 'string') {
+          setBahamutCookie(d.bahamutCookie);
+        }
+      })
+      .catch(() => {});
+  }, [isOpen]);
+
+  const handleSaveBahamutCookie = async (val = bahamutCookie) => {
+    try {
+      await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bahamutCookie: val })
+      });
+      setBahamutCookie(val);
+      setBahamutSaved(true);
+      setTimeout(() => setBahamutSaved(false), 1800);
+    } catch {}
+  };
 
   const platformInfo = getPlatformInfo();
   const [sysInfo, setSysInfo] = useState(null);
@@ -910,6 +937,51 @@ export default function SettingsModal({
                     <span>{txt.r18Warning}</span>
                   </div>
                 )}
+              </div>
+            </div>
+
+            {/* Optional Bahamut (ani.gamer.com.tw) VIP Cookie Setting */}
+            <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-5 space-y-3 shadow-inner">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                    <span>巴哈姆特動畫瘋 VIP Cookie (選填)</span>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                      ani.gamer.com.tw
+                    </span>
+                  </h4>
+                  <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                    填入您的 <code className="text-zinc-200 bg-zinc-800 px-1 py-0.5 rounded">BAHAENUR</code> Cookie 可免除廣告等待並直接播放 1080p 正版繁中串流（需台灣網路環境；若非台灣 IP，自動線路會自動切換至其他來源）。
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="password"
+                  value={bahamutCookie}
+                  onChange={(e) => setBahamutCookie(e.target.value)}
+                  placeholder="貼上 BAHAENUR 值或完整 Cookie 字串..."
+                  autoComplete="off"
+                  className="flex-1 bg-zinc-950 border border-zinc-700/80 rounded-xl px-3 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-cyan-500"
+                />
+                <div className="flex gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleSaveBahamutCookie(bahamutCookie)}
+                    className="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-bold transition-colors cursor-pointer"
+                  >
+                    {bahamutSaved ? '已儲存 ✓' : '儲存 Cookie'}
+                  </button>
+                  {bahamutCookie && (
+                    <button
+                      type="button"
+                      onClick={() => handleSaveBahamutCookie('')}
+                      className="px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-semibold border border-zinc-700 transition-colors cursor-pointer"
+                    >
+                      清除
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

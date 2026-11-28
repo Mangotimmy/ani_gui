@@ -1,6 +1,7 @@
 // src/utils/schedule.js - Helpers for the weekly airing schedule
 import { getAnimeCoverUrl } from './image.js';
 import { pickAnimeTitle } from './titles.js';
+import { fetchJsonWithRetry } from './fetchWithRetry.js';
 
 /** Monday 00:00 (local) of the week containing `date`. */
 export function getWeekStart(date = new Date()) {
@@ -32,8 +33,11 @@ export function dayIndexOf(unixSeconds) {
 }
 
 export async function fetchSchedule(start, end, signal) {
-  const res = await fetch(`/api/schedule?start=${start}&end=${end}`, { signal });
-  const json = await res.json();
+  const json = await fetchJsonWithRetry(
+    `/api/schedule?start=${start}&end=${end}`,
+    { signal },
+    { retries: 1, retryDelayMs: 800, requireSuccess: true }
+  );
   if (!json.success) throw new Error(json.error || 'Schedule request failed');
   return json.data || [];
 }

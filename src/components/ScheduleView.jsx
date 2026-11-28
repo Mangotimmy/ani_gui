@@ -88,6 +88,19 @@ export default function ScheduleView({ currentLang = 'zh-TW', t, onOpenAnime }) 
     return () => controller.abort();
   }, [load]);
 
+  // Center today's / selected day pill in the mobile horizontal strip so Sat/Sun & "今天" badge never clip
+  useEffect(() => {
+    if (status !== 'ready') return;
+    const el = tabRefs.current[selectedDay];
+    if (el && typeof el.scrollIntoView === 'function') {
+      try {
+        el.scrollIntoView({ inline: 'center', block: 'nearest', behavior: 'smooth' });
+      } catch {
+        el.scrollIntoView();
+      }
+    }
+  }, [status, selectedDay]);
+
   const byDay = useMemo(() => {
     const days = Array.from({ length: 7 }, () => []);
     for (const it of items) days[dayIndexOf(it.airingAt)].push(it);
@@ -107,7 +120,7 @@ export default function ScheduleView({ currentLang = 'zh-TW', t, onOpenAnime }) 
   };
 
   return (
-    <div className="pt-24 px-4 md:px-12">
+    <div className="pt-24 pb-24 sm:pb-12 px-4 md:px-12">
       <div className="flex items-center justify-between flex-wrap gap-3 mb-5">
         <div className="flex items-center gap-2">
           <CalendarDays className="w-6 h-6 text-cyan-400" aria-hidden="true" />
@@ -142,7 +155,7 @@ export default function ScheduleView({ currentLang = 'zh-TW', t, onOpenAnime }) 
       {status === 'ready' && (
         <>
           {/* Day selector (mobile / tablet) */}
-          <div role="tablist" aria-label={t('scheduleTitle')} className="lg:hidden flex gap-2 overflow-x-auto hide-scrollbar pb-3">
+          <div role="tablist" aria-label={t('scheduleTitle')} className="lg:hidden flex gap-2 overflow-x-auto hide-scrollbar pb-3 px-0.5 scroll-px-2">
             {dayNames.map((d, i) => {
               const selected = selectedDay === i;
               return (
@@ -156,16 +169,16 @@ export default function ScheduleView({ currentLang = 'zh-TW', t, onOpenAnime }) 
                   tabIndex={selected ? 0 : -1}
                   onClick={() => setSelectedDay(i)}
                   onKeyDown={(e) => onTabKeyDown(e, i)}
-                  className={`shrink-0 min-w-[64px] px-3 py-2 rounded-xl text-center border transition-[background-color,color] duration-150 motion-safe:active:scale-[0.96] ${
+                  className={`shrink-0 min-w-[76px] px-2.5 py-2 rounded-xl text-center border transition-[background-color,color] duration-150 motion-safe:active:scale-[0.96] ${
                     selected
                       ? 'bg-[#E50914] border-[#E50914] text-white shadow-md shadow-red-600/30'
                       : 'bg-zinc-900/80 border-white/[0.08] text-zinc-300 hover:bg-zinc-800'
                   }`}
                 >
-                  <span className="block text-xs font-bold leading-tight flex items-center justify-center gap-1">
+                  <span className="text-xs font-bold leading-tight flex items-center justify-center gap-1 whitespace-nowrap">
                     <span>{d.short}</span>
                     {i === todayIdx && (
-                      <span className={`text-[9px] px-1 py-0.2 rounded font-semibold ${selected ? 'bg-white text-red-600' : 'bg-red-600 text-white'}`}>
+                      <span className={`text-[9px] px-1 py-0.5 rounded font-semibold whitespace-nowrap shrink-0 ${selected ? 'bg-white text-red-600' : 'bg-red-600 text-white'}`}>
                         {t('scheduleToday')}
                       </span>
                     )}

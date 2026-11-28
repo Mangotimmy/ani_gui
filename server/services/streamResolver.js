@@ -3,6 +3,9 @@
 import './dnsFallback.js';
 import { BoundedCache } from './cache.js';
 import { resolveAnime1Stream } from './sources/anime1.js';
+import { resolveFiveDmStream } from './sources/fivedm.js';
+import { resolveBahamutStream } from './sources/bahamut.js';
+import { resolveAllAnimeStream } from './sources/allanime.js';
 import { resolveFramexStream } from './sources/framextv.js';
 import { resolveGogoanimeStream } from './sources/gogoanime.js';
 import { resolveYouTubeStream, checkYouTubeSeriesAvailability } from './sources/youtube.js';
@@ -280,13 +283,24 @@ async function extractStream(embedUrl) {
   return streamConfig;
 }
 
+export function getAutoFailoverOrder(lang = 'zh-TW') {
+  const isZh = String(lang || '').toLowerCase().startsWith('zh');
+  if (isZh) {
+    return ['anime1', '5dm', 'bahamut', 'hianime', 'allanime', 'gogoanime', 'framextv', 'youtube'];
+  }
+  return ['hianime', 'allanime', 'gogoanime', 'framextv', 'anime1', '5dm', 'bahamut', 'youtube'];
+}
+
 export function buildSourceList(activeId = 'auto', { hasYouTube = false } = {}) {
   const sources = [
     { id: 'auto', name: '自動線路 (Auto Failover)', badge: '推薦', active: activeId === 'auto' },
     { id: 'anime1', name: 'Anime1.me (1080p MP4 / 原生繁中硬字)', badge: '繁中', active: activeId === 'anime1' },
+    { id: '5dm', name: '5dm.dev (五彈幕 / 繁簡中多線路)', badge: '繁中', active: activeId === '5dm' },
+    { id: 'bahamut', name: '巴哈姆特動畫瘋 (台灣正版 HLS / 繁中)', badge: '動畫瘋', active: activeId === 'bahamut' },
+    { id: 'hianime', name: 'HiAnime / Zoko (多畫質 HLS / 多國字幕)', badge: '國際', active: activeId === 'hianime' },
+    { id: 'allanime', name: 'AllAnime (ani-cli 原生引擎 / SUB & DUB)', badge: 'ani-cli', active: activeId === 'allanime' },
     { id: 'gogoanime', name: 'Gogoanime (HD 雙語 / Vidmoly & MegaPlay)', badge: '極速', active: activeId === 'gogoanime' },
-    { id: 'framextv', name: 'FramexTV (HD 多伺服器 / VidLink)', badge: '備用', active: activeId === 'framextv' },
-    { id: 'hianime', name: 'HiAnime / Zoko (多畫質 HLS / 多國字幕)', badge: '國際', active: activeId === 'hianime' }
+    { id: 'framextv', name: 'FramexTV (HD 多伺服器 / VidLink)', badge: '備用', active: activeId === 'framextv' }
   ];
 
   if (hasYouTube) {
@@ -299,6 +313,109 @@ export function buildSourceList(activeId = 'auto', { hasYouTube = false } = {}) 
   }
 
   return sources;
+}
+
+async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube }) {
+  const anime = await searchAnime(queryCandidates);
+  console.log(`[StreamResolver] Matched Anime: "${anime.title}" (ID: ${anime.id})`);
+
+  const epMap = await getEpisodeMap(anime.id);
+  const epId = epMap.get(String(episode)) || epMap.values().next().value;
+  if (!epId) {
+    throw new Error(`Episode ${episode} not found in episode list`);
+  }
+
+  const serverInfo = await getServerEmbed(epId, mode);
+  const streamConfig = await extractStream(serverInfo.embedUrl);
+  if (!streamConfig || !streamConfig.src) {
+    throw new Error('Stream playlist URL missing in decrypted payload');
+  }
+
+  console.log(`[StreamResolver] Successfully extracted master M3U8: ${streamConfig.src}`);
+  const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(streamConfig.src)}&referer=${encodeURIComponent(DEFAULT_REFERER)}`;
+
+  const isTradZh = (label) => /(繁|繁體|繁体|traditional|\b(cht|tc|tw|hk|zh-tw|zh-hk)\b)/i.test(label) && !/\bdutch\b/i.test(label);
+  const isSimpZh = (label) => /(简|簡|简体|簡體|simplified|\b(chs|sc|cn|zh-cn|zh-sg)\b)/i.test(label) && !/traditional/i.test(label);
+  const isAnyZh = (label) => isTradZh(label) || isSimpZh(label) || /chinese|中文|\bzh\b/i.test(label);
+
+  const rawSubtitles = (streamConfig.subtitles || []).map(s => {
+    const origLang = s.label || s.lang || 'Subtitles';
+    let cleanLang = origLang;
+    if (isTradZh(origLang)) {
+      cleanLang = `繁體中文 (官方 / CHT) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
+    } else if (isSimpZh(origLang)) {
+      cleanLang = `简体中文 (官方 / CHS) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
+    }
+
+    return {
+      lang: cleanLang,
+      rawLang: origLang,
+      url: s.src,
+      default: !!s.default
+    };
+  });
+
+  const hasChineseSub = rawSubtitles.some(s => isAnyZh(s.rawLang || s.lang));
+
+  const sortedSubtitles = [...rawSubtitles].sort((a, b) => {
+    const aTrad = isTradZh(a.rawLang || a.lang) ? 2 : (isSimpZh(a.rawLang || a.lang) ? 1 : 0);
+    const bTrad = isTradZh(b.rawLang || b.lang) ? 2 : (isSimpZh(b.rawLang || b.lang) ? 1 : 0);
+    return bTrad - aTrad;
+  });
+
+  if (hasChineseSub) {
+    const topZh = sortedSubtitles.find(s => isAnyZh(s.rawLang || s.lang));
+    if (topZh) {
+      sortedSubtitles.forEach(s => { s.default = false; });
+      topZh.default = true;
+    }
+  } else {
+    const baseSub = rawSubtitles.find(s => s.default) || rawSubtitles[0];
+    if (baseSub && baseSub.url) {
+      const zhTwSub = {
+        lang: '繁體中文 (TW/HK - AI繁中)',
+        url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}&to=zh-TW`,
+        default: true,
+        isAutoTranslated: true
+      };
+      const zhCnSub = {
+        lang: '简体中文 (CN - AI简中)',
+        url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}&to=zh-CN`,
+        default: false,
+        isAutoTranslated: true
+      };
+      sortedSubtitles.unshift(zhTwSub, zhCnSub);
+    }
+  }
+
+  const subtitles = sortedSubtitles;
+  const proxiedSubtitles = sortedSubtitles.map(s => ({
+    ...s,
+    url: s.isAutoTranslated ? s.url : `/api/proxy?url=${encodeURIComponent(s.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}`
+  }));
+
+  const requestedModeMismatch = (mode === 'cantonese' || mode === 'dub') && serverInfo.mode !== mode;
+  const audioNotice = requestedModeMismatch
+    ? (mode === 'cantonese'
+        ? '此線上串流伺服器目前僅提供日語原聲 (SUB)。如需完整香港粵語配音，推薦使用「BT / 磁力下載」取得香港 Viu OTT / TVB 雙語 1080p 粵配版本！'
+        : '此動漫之線上串流目前未提供英語配音，已自動為您切換至日語原聲 (SUB)。')
+    : null;
+
+  return {
+    success: true,
+    animeTitle: anime.title,
+    episode: Number(episode),
+    mode: serverInfo.mode,
+    activeSource: 'hianime',
+    serverName: `${serverInfo.serverName} (Multi-Quality HLS)`,
+    availableSources: buildSourceList('hianime', { hasYouTube }),
+    streamUrl: streamConfig.src,
+    proxiedStreamUrl,
+    subtitles,
+    proxiedSubtitles,
+    referer: DEFAULT_REFERER,
+    audioNotice
+  };
 }
 
 // Main Export: Resolve stream for any anime with multi-source support
@@ -314,7 +431,9 @@ export async function resolveStream({
   anilistId = null,
   season = 1,
   synonyms = [],
-  trailer = null
+  trailer = null,
+  lang = 'zh-TW',
+  bahamutCookie = ''
 }) {
   const queryCandidates = [
     ...(Array.isArray(candidates) ? candidates : (typeof candidates === 'string' ? candidates.split(/\|\||\||,/) : [])),
@@ -322,7 +441,7 @@ export async function resolveStream({
     animeTitle
   ].filter(Boolean);
 
-  console.log(`[StreamResolver] Resolving stream for [${queryCandidates.join(', ')}] Ep ${episode} (${mode}, Source: ${source}, AniList: ${anilistId || 'n/a'})...`);
+  console.log(`[StreamResolver] Resolving stream for [${queryCandidates.join(', ')}] Ep ${episode} (${mode}, Source: ${source}, Lang: ${lang}, AniList: ${anilistId || 'n/a'})...`);
 
   if (maxAiredCap !== null && maxAiredCap !== undefined && Number(maxAiredCap) > 0 && Number(episode) > Number(maxAiredCap)) {
     return {
@@ -334,298 +453,105 @@ export async function resolveStream({
     };
   }
 
-  // 1. Explicit YouTube series selection
-  if (source === 'youtube') {
-    const ytRes = await resolveYouTubeStream({ 
-      title: animeTitle, 
-      candidates: queryCandidates, 
-      episode, 
-      anilistId 
-    });
-    if (ytRes && ytRes.success) {
-      return {
-        ...ytRes,
-        activeSource: 'youtube',
-        availableSources: buildSourceList('youtube', { hasYouTube: true })
-      };
-    }
-    return {
-      success: false,
-      activeSource: 'youtube',
-      availableSources: buildSourceList('youtube', { hasYouTube: false }),
-      error: ytRes?.error || `Video unavailable: The uploader has not made this video available in your country (YouTube 查無《${animeTitle}》第 ${episode} 集可在您地區播放之正版系列影集)。`,
-      suggestedFallback: 'auto'
-    };
-  }
-
-  // Probe YouTube series availability for building source list
+  // Probe YouTube series availability for building source list (fast cache-backed check)
   let hasYouTube = false;
-  try {
-    hasYouTube = await checkYouTubeSeriesAvailability(queryCandidates, episode);
-  } catch {}
-
-  // 2. Explicit Anime1 selection
-  if (source === 'anime1') {
-    const a1Res = await resolveAnime1Stream({ title: animeTitle, candidates: queryCandidates, episode });
-    if (a1Res && a1Res.success) {
-      return {
-        ...a1Res,
-        activeSource: 'anime1',
-        availableSources: buildSourceList('anime1', { hasYouTube })
-      };
-    }
-    return {
-      success: false,
-      activeSource: 'anime1',
-      availableSources: buildSourceList('anime1', { hasYouTube }),
-      error: a1Res?.error || `Anime1 找不到《${animeTitle}》第 ${episode} 集。`,
-      suggestedFallback: 'hianime'
-    };
-  }
-
-  // 3. Explicit Gogoanime selection
-  if (source === 'gogoanime') {
-    const gogoRes = await resolveGogoanimeStream({
-      title: animeTitle,
-      candidates: queryCandidates,
-      episode,
-      mode,
-      season
-    });
-    if (gogoRes && gogoRes.success) {
-      return {
-        ...gogoRes,
-        activeSource: 'gogoanime',
-        availableSources: buildSourceList('gogoanime', { hasYouTube })
-      };
-    }
-    return {
-      success: false,
-      activeSource: 'gogoanime',
-      availableSources: buildSourceList('gogoanime', { hasYouTube }),
-      error: gogoRes?.error || `Gogoanime 找不到《${animeTitle}》第 ${episode} 集。`,
-      suggestedFallback: 'hianime'
-    };
-  }
-
-  // 4. Explicit FramexTV selection
-  if (source === 'framextv') {
-    const fxRes = await resolveFramexStream({ 
-      title: animeTitle, 
-      candidates: queryCandidates, 
-      episode, 
-      season, 
-      anilistId, 
-      tmdbId, 
-      mode 
-    });
-    if (fxRes && fxRes.success) {
-      return {
-        ...fxRes,
-        activeSource: 'framextv',
-        availableSources: buildSourceList('framextv', { hasYouTube })
-      };
-    }
-    return {
-      success: false,
-      activeSource: 'framextv',
-      availableSources: buildSourceList('framextv', { hasYouTube }),
-      error: fxRes?.error || `FramexTV 找不到《${animeTitle}》第 ${episode} 集。`,
-      suggestedFallback: 'hianime'
-    };
-  }
-
-  // 3. HiAnime resolution (used for source === 'hianime' or primary in source === 'auto')
-  let hiAnimeError = null;
-  try {
-    const anime = await searchAnime(queryCandidates);
-    console.log(`[StreamResolver] Matched Anime: "${anime.title}" (ID: ${anime.id})`);
-
-    const epMap = await getEpisodeMap(anime.id);
-    const epId = epMap.get(String(episode)) || epMap.values().next().value;
-    if (!epId) {
-      throw new Error(`Episode ${episode} not found in episode list`);
-    }
-
-    const serverInfo = await getServerEmbed(epId, mode);
-    const streamConfig = await extractStream(serverInfo.embedUrl);
-    if (!streamConfig || !streamConfig.src) {
-      throw new Error('Stream playlist URL missing in decrypted payload');
-    }
-
-    console.log(`[StreamResolver] Successfully extracted master M3U8: ${streamConfig.src}`);
-    const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(streamConfig.src)}&referer=${encodeURIComponent(DEFAULT_REFERER)}`;
-
-    // Parse subtitles format
-    const isTradZh = (label) => /(繁|繁體|繁体|traditional|\b(cht|tc|tw|hk|zh-tw|zh-hk)\b)/i.test(label) && !/\bdutch\b/i.test(label);
-    const isSimpZh = (label) => /(简|簡|简体|簡體|simplified|\b(chs|sc|cn|zh-cn|zh-sg)\b)/i.test(label) && !/traditional/i.test(label);
-    const isAnyZh = (label) => isTradZh(label) || isSimpZh(label) || /chinese|中文|\bzh\b/i.test(label);
-
-    const rawSubtitles = (streamConfig.subtitles || []).map(s => {
-      const origLang = s.label || s.lang || 'Subtitles';
-      let cleanLang = origLang;
-      if (isTradZh(origLang)) {
-        cleanLang = `繁體中文 (官方 / CHT) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
-      } else if (isSimpZh(origLang)) {
-        cleanLang = `简体中文 (官方 / CHS) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
-      }
-
-      return {
-        lang: cleanLang,
-        rawLang: origLang,
-        url: s.src,
-        default: !!s.default
-      };
-    });
-
-    const hasChineseSub = rawSubtitles.some(s => isAnyZh(s.rawLang || s.lang));
-
-    let sortedSubtitles = [...rawSubtitles].sort((a, b) => {
-      const aTrad = isTradZh(a.rawLang || a.lang) ? 2 : (isSimpZh(a.rawLang || a.lang) ? 1 : 0);
-      const bTrad = isTradZh(b.rawLang || b.lang) ? 2 : (isSimpZh(b.rawLang || b.lang) ? 1 : 0);
-      return bTrad - aTrad;
-    });
-
-    if (hasChineseSub) {
-      const topZh = sortedSubtitles.find(s => isAnyZh(s.rawLang || s.lang));
-      if (topZh) {
-        sortedSubtitles.forEach(s => { s.default = false; });
-        topZh.default = true;
-      }
-    } else {
-      const baseSub = rawSubtitles.find(s => s.default) || rawSubtitles[0];
-      if (baseSub && baseSub.url) {
-        const zhTwSub = {
-          lang: '繁體中文 (TW/HK - AI繁中)',
-          url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}&to=zh-TW`,
-          default: true,
-          isAutoTranslated: true
-        };
-        const zhCnSub = {
-          lang: '简体中文 (CN - AI简中)',
-          url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}&to=zh-CN`,
-          default: false,
-          isAutoTranslated: true
-        };
-        sortedSubtitles.unshift(zhTwSub, zhCnSub);
-      }
-    }
-
-    const subtitles = sortedSubtitles;
-    const proxiedSubtitles = sortedSubtitles.map(s => ({
-      ...s,
-      url: s.isAutoTranslated ? s.url : `/api/proxy?url=${encodeURIComponent(s.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}`
-    }));
-
-    const requestedModeMismatch = (mode === 'cantonese' || mode === 'dub') && serverInfo.mode !== mode;
-    const audioNotice = requestedModeMismatch
-      ? (mode === 'cantonese'
-          ? '此線上串流伺服器目前僅提供日語原聲 (SUB)。如需完整香港粵語配音，推薦使用「BT / 磁力下載」取得香港 Viu OTT / TVB 雙語 1080p 粵配版本！'
-          : '此動漫之線上串流目前未提供英語配音，已自動為您切換至日語原聲 (SUB)。')
-      : null;
-
-    return {
-      success: true,
-      animeTitle: anime.title,
-      episode: Number(episode),
-      mode: serverInfo.mode,
-      activeSource: 'hianime',
-      serverName: `${serverInfo.serverName} (Multi-Quality HLS)`,
-      availableSources: buildSourceList('hianime', { hasYouTube }),
-      streamUrl: streamConfig.src,
-      proxiedStreamUrl,
-      subtitles,
-      proxiedSubtitles,
-      referer: DEFAULT_REFERER,
-      audioNotice
-    };
-  } catch (err) {
-    hiAnimeError = err.message;
-    console.warn(`[StreamResolver] HiAnime failed: ${err.message}. Checking alternative sources...`);
-  }
-
-  // 4. Fallback in 'auto' mode: Try Anime1
-  if (source === 'auto') {
+  if (source === 'youtube') {
+    hasYouTube = true;
+  } else {
     try {
-      const a1Res = await resolveAnime1Stream({ title: animeTitle, candidates: queryCandidates, episode });
-      if (a1Res && a1Res.success) {
-        console.log(`[StreamResolver] Auto-fallback to Anime1 succeeded for "${animeTitle}" Ep ${episode}`);
-        return {
-          ...a1Res,
-          activeSource: 'anime1',
-          availableSources: buildSourceList('anime1', { hasYouTube })
-        };
-      }
+      hasYouTube = await checkYouTubeSeriesAvailability(queryCandidates, episode);
     } catch {}
+  }
 
-    // Try Gogoanime fallback
+  const trySource = async (srcId) => {
+    switch (srcId) {
+      case 'anime1': {
+        const res = await resolveAnime1Stream({ title: animeTitle, candidates: queryCandidates, episode });
+        return res?.success ? { ...res, activeSource: 'anime1', availableSources: buildSourceList('anime1', { hasYouTube }) } : res;
+      }
+      case '5dm': {
+        const res = await resolveFiveDmStream({ title: animeTitle, candidates: queryCandidates, episode });
+        return res?.success ? { ...res, activeSource: '5dm', availableSources: buildSourceList('5dm', { hasYouTube }) } : res;
+      }
+      case 'bahamut': {
+        const res = await resolveBahamutStream({ title: animeTitle, candidates: queryCandidates, episode, bahamutCookie });
+        return res?.success ? { ...res, activeSource: 'bahamut', availableSources: buildSourceList('bahamut', { hasYouTube }) } : res;
+      }
+      case 'allanime': {
+        const res = await resolveAllAnimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode });
+        return res?.success ? { ...res, activeSource: 'allanime', availableSources: buildSourceList('allanime', { hasYouTube }) } : res;
+      }
+      case 'gogoanime': {
+        const res = await resolveGogoanimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, season });
+        return res?.success ? { ...res, activeSource: 'gogoanime', availableSources: buildSourceList('gogoanime', { hasYouTube }) } : res;
+      }
+      case 'framextv': {
+        const res = await resolveFramexStream({ title: animeTitle, candidates: queryCandidates, episode, season, anilistId, tmdbId, mode });
+        return res?.success ? { ...res, activeSource: 'framextv', availableSources: buildSourceList('framextv', { hasYouTube }) } : res;
+      }
+      case 'hianime': {
+        return await resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube });
+      }
+      case 'youtube': {
+        if (!hasYouTube) return { success: false, error: 'YouTube 無此系列影集' };
+        const res = await resolveYouTubeStream({ title: animeTitle, candidates: queryCandidates, episode, anilistId });
+        return res?.success ? { ...res, activeSource: 'youtube', availableSources: buildSourceList('youtube', { hasYouTube: true }) } : res;
+      }
+      default:
+        return { success: false, error: `Unknown source: ${srcId}` };
+    }
+  };
+
+  // Explicit single-source selection
+  if (source && source !== 'auto') {
     try {
-      const gogoRes = await resolveGogoanimeStream({
-        title: animeTitle,
-        candidates: queryCandidates,
-        episode,
-        mode,
-        season
-      });
-      if (gogoRes && gogoRes.success) {
-        console.log(`[StreamResolver] Auto-fallback to Gogoanime succeeded for "${animeTitle}" Ep ${episode}`);
-        return {
-          ...gogoRes,
-          activeSource: 'gogoanime',
-          availableSources: buildSourceList('gogoanime', { hasYouTube })
-        };
-      }
-    } catch {}
+      const res = await trySource(source);
+      if (res?.success) return res;
+      return {
+        success: false,
+        activeSource: source,
+        availableSources: buildSourceList(source, { hasYouTube: source === 'youtube' ? false : hasYouTube }),
+        error: res?.error || `${source} 找不到《${animeTitle}》第 ${episode} 集。`,
+        geoBlocked: Boolean(res?.geoBlocked),
+        requiresVipCookie: Boolean(res?.requiresVipCookie),
+        suggestedFallback: 'auto'
+      };
+    } catch (err) {
+      return {
+        success: false,
+        activeSource: source,
+        availableSources: buildSourceList(source, { hasYouTube }),
+        error: err.message || `${source} 解析失敗。`,
+        suggestedFallback: 'auto'
+      };
+    }
+  }
 
-    // Try FramexTV fallback (Direct API or Embed)
+  // Language-aware Auto Failover chain
+  const order = getAutoFailoverOrder(lang);
+  let lastError = null;
+  for (const srcId of order) {
+    if (srcId === 'youtube' && !hasYouTube) continue;
     try {
-      const fxRes = await resolveFramexStream({ 
-        title: animeTitle, 
-        candidates: queryCandidates, 
-        episode, 
-        season, 
-        anilistId, 
-        tmdbId, 
-        mode 
-      });
-      if (fxRes && fxRes.success) {
-        console.log(`[StreamResolver] Auto-fallback to FramexTV succeeded for "${animeTitle}" Ep ${episode}`);
-        return {
-          ...fxRes,
-          activeSource: 'framextv',
-          availableSources: buildSourceList('framextv', { hasYouTube })
-        };
+      const res = await trySource(srcId);
+      if (res?.success) {
+        console.log(`[StreamResolver] Auto-failover resolved via "${srcId}" for "${animeTitle}" Ep ${episode}`);
+        return res;
       }
-    } catch {}
-
-    // Try YouTube series fallback if other streams fail and series exists on YouTube
-    if (hasYouTube) {
-      try {
-        const ytRes = await resolveYouTubeStream({ 
-          title: animeTitle, 
-          candidates: queryCandidates, 
-          episode, 
-          anilistId 
-        });
-        if (ytRes && ytRes.success) {
-          console.log(`[StreamResolver] Auto-fallback to YouTube series succeeded for "${animeTitle}" Ep ${episode}`);
-          return {
-            ...ytRes,
-            activeSource: 'youtube',
-            availableSources: buildSourceList('youtube', { hasYouTube: true })
-          };
-        }
-      } catch {}
+      if (res?.error) lastError = res.error;
+    } catch (err) {
+      lastError = err.message;
+      console.warn(`[StreamResolver] Source "${srcId}" failed: ${err.message}. Trying next...`);
     }
   }
 
   return {
     success: false,
-    error: hiAnimeError || `無法取得《${animeTitle}》第 ${episode} 集的串流資源。`,
+    error: lastError || `無法取得《${animeTitle}》第 ${episode} 集的串流資源。`,
     animeTitle,
     episode,
     mode,
-    availableSources: buildSourceList('hianime', { hasYouTube })
+    availableSources: buildSourceList('auto', { hasYouTube })
   };
 }
 
@@ -682,6 +608,6 @@ export async function getAvailableEpisodes(queryOrCandidates, forceRefresh = fal
 }
 
 export const resolveStreamWithFailover = resolveStream;
-export default { resolveStream, resolveStreamWithFailover, buildSourceList, getAvailableEpisodes };
+export default { resolveStream, resolveStreamWithFailover, buildSourceList, getAutoFailoverOrder, getAvailableEpisodes };
 
 

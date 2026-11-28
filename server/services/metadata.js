@@ -86,50 +86,94 @@ class AniListRateLimiter {
 }
 
 const anilistLimiter = new AniListRateLimiter();
+const inFlightRequests = new Map();
+const staleFallbackCache = new BoundedCache(400, 24 * 60 * 60 * 1000); // 24h stale-while-error fallback
 
-async function anilistQuery(query, variables = {}) {
-  // If rate-limited, skip immediately to prevent cascading timeouts
-  if (Date.now() < anilistLimiter.rateLimitedUntil) {
-    return null;
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function coalesceRequest(key, factory) {
+  if (inFlightRequests.has(key)) {
+    return inFlightRequests.get(key);
   }
-
-  await anilistLimiter.acquire();
-  try {
-    const res = await fetch(ANILIST_URL, {
-      method: 'POST',
-      signal: AbortSignal.timeout(8000),
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'User-Agent': BROWSER_UA
-      },
-      body: JSON.stringify({ query, variables })
+  const p = Promise.resolve()
+    .then(factory)
+    .finally(() => {
+      inFlightRequests.delete(key);
     });
+  inFlightRequests.set(key, p);
+  return p;
+}
 
-    if (res.status === 429) {
-      const retryAfterHeader = res.headers.get('retry-after');
-      const retryAfter = retryAfterHeader ? parseInt(retryAfterHeader, 10) : 30;
-      anilistLimiter.setRateLimited(isNaN(retryAfter) ? 30 : retryAfter);
+async function anilistQuery(query, variables = {}, { retries = 2, timeoutMs = 10000 } = {}) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    // If rate-limited for a long window (>12s), bail out so stale fallback can serve immediately
+    const rateWait = anilistLimiter.rateLimitedUntil - Date.now();
+    if (rateWait > 12000) {
       return null;
     }
 
-    if (res.status === 404) {
+    await anilistLimiter.acquire();
+    try {
+      const res = await fetch(ANILIST_URL, {
+        method: 'POST',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+          'User-Agent': BROWSER_UA
+        },
+        body: JSON.stringify({ query, variables })
+      });
+
+      if (res.status === 429) {
+        const retryAfterHeader = res.headers.get('retry-after');
+        const parsedRetry = retryAfterHeader ? parseInt(retryAfterHeader, 10) : 10;
+        const cooldownSec = Number.isFinite(parsedRetry) ? Math.min(Math.max(parsedRetry, 2), 15) : 10;
+        anilistLimiter.setRateLimited(cooldownSec);
+        if (attempt < retries && cooldownSec <= 8) {
+          await sleep(cooldownSec * 1000 + Math.floor(Math.random() * 400));
+          continue;
+        }
+        return null;
+      }
+
+      if (res.status === 404) {
+        return null;
+      }
+
+      if (res.status >= 500 && attempt < retries) {
+        await sleep(600 * (attempt + 1) + Math.floor(Math.random() * 300));
+        continue;
+      }
+
+      if (!res.ok) {
+        throw new Error(`AniList HTTP ${res.status}`);
+      }
+      const json = await res.json();
+      if (json?.data) return json.data;
+      if (attempt < retries) {
+        await sleep(500 * (attempt + 1));
+        continue;
+      }
       return null;
+    } catch (err) {
+      const isLast = attempt >= retries;
+      if (isLast && !err.message?.includes('404')) {
+        const cause = err.cause?.message || err.cause?.code || '';
+        console.warn('AniList fetch notice:', err.message, cause ? `(${cause})` : '');
+      }
+      if (!isLast) {
+        await sleep(650 * (attempt + 1) + Math.floor(Math.random() * 350));
+        continue;
+      }
+      return null;
+    } finally {
+      anilistLimiter.release();
     }
-    if (!res.ok) {
-      throw new Error(`AniList HTTP ${res.status}`);
-    }
-    const json = await res.json();
-    return json.data;
-  } catch (err) {
-    if (!err.message?.includes('404')) {
-      const cause = err.cause?.message || err.cause?.code || '';
-      console.warn('AniList fetch notice:', err.message, cause ? `(${cause})` : '');
-    }
-    return null;
-  } finally {
-    anilistLimiter.release();
   }
+  return null;
 }
 
 const MEDIA_FIELDS = `
@@ -249,19 +293,25 @@ export async function getTrending(page = 1, perPage = 50) {
   const cached = metadataListCache.get(cacheKey);
   if (cached) return cached;
 
-  const query = `
-    query ($page: Int, $perPage: Int) {
-      Page(page: $page, perPage: $perPage) {
-        media(sort: TRENDING_DESC, type: ANIME) {
-          ${MEDIA_FIELDS}
+  return coalesceRequest(cacheKey, async () => {
+    const query = `
+      query ($page: Int, $perPage: Int) {
+        Page(page: $page, perPage: $perPage) {
+          media(sort: TRENDING_DESC, type: ANIME) {
+            ${MEDIA_FIELDS}
+          }
         }
       }
+    `;
+    const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
+    const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
+    if (result && result.length > 0) {
+      metadataListCache.set(cacheKey, result);
+      staleFallbackCache.set(cacheKey, result);
+      return result;
     }
-  `;
-  const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
-  const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
-  if (result && result.length > 0) metadataListCache.set(cacheKey, result);
-  return result;
+    return staleFallbackCache.get(cacheKey) || [];
+  });
 }
 
 export async function getPopular(page = 1, perPage = 50) {
@@ -269,19 +319,25 @@ export async function getPopular(page = 1, perPage = 50) {
   const cached = metadataListCache.get(cacheKey);
   if (cached) return cached;
 
-  const query = `
-    query ($page: Int, $perPage: Int) {
-      Page(page: $page, perPage: $perPage) {
-        media(sort: POPULARITY_DESC, type: ANIME) {
-          ${MEDIA_FIELDS}
+  return coalesceRequest(cacheKey, async () => {
+    const query = `
+      query ($page: Int, $perPage: Int) {
+        Page(page: $page, perPage: $perPage) {
+          media(sort: POPULARITY_DESC, type: ANIME) {
+            ${MEDIA_FIELDS}
+          }
         }
       }
+    `;
+    const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
+    const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
+    if (result && result.length > 0) {
+      metadataListCache.set(cacheKey, result);
+      staleFallbackCache.set(cacheKey, result);
+      return result;
     }
-  `;
-  const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
-  const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
-  if (result && result.length > 0) metadataListCache.set(cacheKey, result);
-  return result;
+    return staleFallbackCache.get(cacheKey) || [];
+  });
 }
 
 export async function getTopRated(page = 1, perPage = 50) {
@@ -289,19 +345,25 @@ export async function getTopRated(page = 1, perPage = 50) {
   const cached = metadataListCache.get(cacheKey);
   if (cached) return cached;
 
-  const query = `
-    query ($page: Int, $perPage: Int) {
-      Page(page: $page, perPage: $perPage) {
-        media(sort: SCORE_DESC, type: ANIME) {
-          ${MEDIA_FIELDS}
+  return coalesceRequest(cacheKey, async () => {
+    const query = `
+      query ($page: Int, $perPage: Int) {
+        Page(page: $page, perPage: $perPage) {
+          media(sort: SCORE_DESC, type: ANIME) {
+            ${MEDIA_FIELDS}
+          }
         }
       }
+    `;
+    const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
+    const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
+    if (result && result.length > 0) {
+      metadataListCache.set(cacheKey, result);
+      staleFallbackCache.set(cacheKey, result);
+      return result;
     }
-  `;
-  const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
-  const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
-  if (result && result.length > 0) metadataListCache.set(cacheKey, result);
-  return result;
+    return staleFallbackCache.get(cacheKey) || [];
+  });
 }
 
 export async function getUpcoming(page = 1, perPage = 50) {
@@ -309,19 +371,25 @@ export async function getUpcoming(page = 1, perPage = 50) {
   const cached = metadataListCache.get(cacheKey);
   if (cached) return cached;
 
-  const query = `
-    query ($page: Int, $perPage: Int) {
-      Page(page: $page, perPage: $perPage) {
-        media(status: NOT_YET_RELEASED, sort: POPULARITY_DESC, type: ANIME) {
-          ${MEDIA_FIELDS}
+  return coalesceRequest(cacheKey, async () => {
+    const query = `
+      query ($page: Int, $perPage: Int) {
+        Page(page: $page, perPage: $perPage) {
+          media(status: NOT_YET_RELEASED, sort: POPULARITY_DESC, type: ANIME) {
+            ${MEDIA_FIELDS}
+          }
         }
       }
+    `;
+    const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
+    const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
+    if (result && result.length > 0) {
+      metadataListCache.set(cacheKey, result);
+      staleFallbackCache.set(cacheKey, result);
+      return result;
     }
-  `;
-  const data = await anilistQuery(query, { page: parseInt(page), perPage: parseInt(perPage) });
-  const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
-  if (result && result.length > 0) metadataListCache.set(cacheKey, result);
-  return result;
+    return staleFallbackCache.get(cacheKey) || [];
+  });
 }
 
 export async function getAiringSchedule(startUnix, endUnix) {
@@ -335,38 +403,65 @@ export async function getAiringSchedule(startUnix, endUnix) {
     }));
   }
 
-  const query = `
-    query ($page: Int, $start: Int, $end: Int) {
-      Page(page: $page, perPage: 50) {
-        pageInfo { hasNextPage }
-        airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
-          episode
-          airingAt
-          media {
-            ${MEDIA_FIELDS}
+  return coalesceRequest(cacheKey, async () => {
+    const query = `
+      query ($page: Int, $start: Int, $end: Int) {
+        Page(page: $page, perPage: 50) {
+          pageInfo { hasNextPage }
+          airingSchedules(airingAt_greater: $start, airingAt_lesser: $end, sort: TIME) {
+            episode
+            airingAt
+            media {
+              ${MEDIA_FIELDS}
+            }
           }
         }
       }
+    `;
+    const items = [];
+    let isComplete = true;
+    for (let page = 1; page <= 6; page++) {
+      let data = await anilistQuery(query, { page, start: startUnix - 1, end: endUnix });
+      if (!data) {
+        // One extra page-level retry before declaring the week incomplete
+        await sleep(800);
+        data = await anilistQuery(query, { page, start: startUnix - 1, end: endUnix }, { retries: 1 });
+      }
+      if (!data?.Page) {
+        isComplete = false;
+        console.warn(`[Schedule] Page ${page} failed for ${cacheKey}; refusing to cache partial schedule.`);
+        break;
+      }
+      const rows = data.Page.airingSchedules || [];
+      items.push(...rows);
+      if (!data.Page.pageInfo?.hasNextPage) break;
     }
-  `;
-  const items = [];
-  for (let page = 1; page <= 6; page++) {
-    const data = await anilistQuery(query, { page, start: startUnix - 1, end: endUnix });
-    const rows = data?.Page?.airingSchedules || [];
-    items.push(...rows);
-    if (!data?.Page?.pageInfo?.hasNextPage) break;
-  }
 
-  const visible = items.filter(r => r.media && !r.media.isAdult);
-  const enriched = await enrichWithChineseTitlesAsync(visible.map(r => r.media), { budgetMs: 4000 });
-  const nowSec = Math.floor(Date.now() / 1000);
-  const result = visible.map((r, i) => ({
-    episode: r.episode,
-    airingAt: r.airingAt,
-    media: refreshNextAiring(enriched[i] || r.media, nowSec)
-  }));
-  if (result.length > 0) metadataListCache.set(cacheKey, result);
-  return result;
+    const visible = items.filter(r => r.media && !r.media.isAdult);
+    const enriched = await enrichWithChineseTitlesAsync(visible.map(r => r.media), { budgetMs: 4000 });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const result = visible.map((r, i) => ({
+      episode: r.episode,
+      airingAt: r.airingAt,
+      media: refreshNextAiring(enriched[i] || r.media, nowSec)
+    }));
+
+    if (isComplete && result.length > 0) {
+      metadataListCache.set(cacheKey, result);
+      staleFallbackCache.set(cacheKey, result);
+      return result;
+    }
+
+    // If a page failed mid-week, prefer a previously cached complete week over a truncated Mon-Thu list
+    const stale = staleFallbackCache.get(cacheKey);
+    if (stale && stale.length > result.length) {
+      return stale.map(item => ({
+        ...item,
+        media: refreshNextAiring(item.media, nowSec)
+      }));
+    }
+    return result;
+  });
 }
 
 export async function getByGenre(genre, page = 1, perPage = 50) {
@@ -374,19 +469,25 @@ export async function getByGenre(genre, page = 1, perPage = 50) {
   const cached = metadataListCache.get(cacheKey);
   if (cached) return cached;
 
-  const query = `
-    query ($genre: String, $page: Int, $perPage: Int) {
-      Page(page: $page, perPage: $perPage) {
-        media(genre: $genre, sort: POPULARITY_DESC, type: ANIME) {
-          ${MEDIA_FIELDS}
+  return coalesceRequest(cacheKey, async () => {
+    const query = `
+      query ($genre: String, $page: Int, $perPage: Int) {
+        Page(page: $page, perPage: $perPage) {
+          media(genre: $genre, sort: POPULARITY_DESC, type: ANIME) {
+            ${MEDIA_FIELDS}
+          }
         }
       }
+    `;
+    const data = await anilistQuery(query, { genre, page: parseInt(page), perPage: parseInt(perPage) });
+    const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
+    if (result && result.length > 0) {
+      metadataListCache.set(cacheKey, result);
+      staleFallbackCache.set(cacheKey, result);
+      return result;
     }
-  `;
-  const data = await anilistQuery(query, { genre, page: parseInt(page), perPage: parseInt(perPage) });
-  const result = await enrichPaginatedList(data?.Page?.media || [], page, cacheKey);
-  if (result && result.length > 0) metadataListCache.set(cacheKey, result);
-  return result;
+    return staleFallbackCache.get(cacheKey) || [];
+  });
 }
 
 // Smart Query Expander for Anime Aliases, Seasons & Release Years

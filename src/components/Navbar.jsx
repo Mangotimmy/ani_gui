@@ -531,7 +531,7 @@ function Navbar({
 
           {/* Search History & Trending Suggestions Dropdown */}
           {showHistoryDropdown && (
-            <div className="absolute right-0 top-full mt-2 w-[calc(100vw-24px)] max-w-xs sm:w-80 bg-[#16161a]/98 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.8)] backdrop-blur-2xl overflow-hidden z-50 p-2.5 animate-in fade-in zoom-in-95">
+            <div className="fixed left-3 right-3 top-[58px] w-auto max-h-[calc(100dvh-84px)] overflow-y-auto sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 bg-[#16161a]/98 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-50 p-2.5 animate-in fade-in zoom-in-95">
               {/* Live anime suggestions: real matches for Japanese / English / short names */}
               {searchQuery.trim() && (
                 <div className="mb-2 pb-2 border-b border-white/[0.08]">
@@ -670,7 +670,7 @@ function Navbar({
           <button
             type="button"
             onClick={() => {
-              setShowNotificationsDropdown(prev => !prev);
+              setShowNotificationsDropdown(prev => { const next = !prev; if (next) { setShowMobileMenu(false); setShowLangMenu(false); setShowHistoryDropdown(false); } return next; });
               if (!showNotificationsDropdown && unreadCount > 0) {
                 markAllNotificationsAsRead();
               }
@@ -691,7 +691,7 @@ function Navbar({
 
           {/* Notifications Dropdown Panel */}
           {showNotificationsDropdown && (
-            <div className="absolute right-0 top-full mt-2 w-[calc(100vw-24px)] max-w-sm sm:w-96 bg-[#16161a]/98 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.85)] backdrop-blur-2xl overflow-hidden z-50 animate-in fade-in zoom-in-95">
+            <div className="fixed left-3 right-3 top-[58px] w-auto max-h-[calc(100dvh-84px)] sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 bg-[#16161a]/98 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.85)] backdrop-blur-2xl overflow-hidden z-50 animate-in fade-in zoom-in-95 flex flex-col">
               {/* Header */}
               <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.08] bg-white/[0.02]">
                 <div className="flex items-center gap-2">
@@ -892,7 +892,7 @@ function Navbar({
 
     {/* Mobile Navigation Drawer */}
     {showMobileMenu && (
-      <div className="fixed top-[52px] left-0 right-0 z-40 lg:hidden bg-[#0e0e11]/98 backdrop-blur-2xl border-b border-white/[0.08] shadow-2xl px-4 py-3 flex flex-col gap-1 animate-in fade-in slide-in-from-top-2">
+      <div className="fixed top-[52px] left-0 right-0 z-40 lg:hidden max-h-[calc(100dvh-56px)] overflow-y-auto bg-[#0e0e11]/98 backdrop-blur-2xl border-b border-white/[0.08] shadow-2xl px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex flex-col gap-1 animate-in fade-in slide-in-from-top-2">
         <button onClick={() => { setActiveTab('home'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'home' && !searchQuery ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}>{t('home')}</button>
         <button onClick={() => { setActiveTab('trending'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'trending' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Flame className="w-4 h-4 text-amber-400" />{t('trending')}</button>
         <button onClick={() => { setActiveTab('upcoming'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'upcoming' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Clock className="w-4 h-4 text-cyan-400" />{t('upcoming')}</button>

@@ -10,6 +10,7 @@ import { getAnimeCoverUrl, getAnimeBannerUrl, toCachedImageUrl } from '../utils/
 import { ThumbnailImage } from './ThumbnailImage.jsx';
 import { pickAnimeTitle } from '../utils/titles.js';
 import { getActiveNextAiring, getMaxAiredCap, formatTimeUntilAiring } from '../utils/schedule.js';
+import { fetchJsonWithRetry } from '../utils/fetchWithRetry.js';
 import AnimeComments from './AnimeComments';
 import AnimeInfoLinks from './AnimeInfoLinks';
 
@@ -172,8 +173,7 @@ export default function DetailModal({
       if (maxAiredCap) params.set('maxAiredCap', String(maxAiredCap));
 
       const url = `/api/anime/${encodeURIComponent(title)}/episodes?${params.toString()}`;
-      const res = await fetch(url, { signal });
-      const data = await res.json();
+      const data = await fetchJsonWithRetry(url, { signal }, { retries: 1, retryDelayMs: 700 });
       if (latestAnimeIdRef.current !== targetId) return;
       if (data.success && Array.isArray(data.uploadedEpisodes) && data.uploadedEpisodes.length > 0) {
         const validatedEpisodes = maxAiredCap 
@@ -263,8 +263,7 @@ export default function DetailModal({
       Boolean(anime.nextAiringEpisode);
 
     if (!Array.isArray(anime.relations) || !anime.description || !anime.externalLinks || needsFreshAiring) {
-      fetch(`/api/anime/${targetId}`, { signal: controller.signal })
-        .then(r => r.json())
+      fetchJsonWithRetry(`/api/anime/${targetId}`, { signal: controller.signal }, { retries: 1, retryDelayMs: 750, requireSuccess: true })
         .then(d => {
           if (latestAnimeIdRef.current !== targetId) return;
           if (d?.success && d?.data) {
@@ -311,8 +310,7 @@ export default function DetailModal({
     const targetLang = currentLang === 'zh-CN' ? 'zh-CN' : 'zh-TW';
 
     const refreshParam = chineseRefresh > 0 ? `&refresh=${chineseRefresh}` : '';
-    fetch(`/api/anime/${targetId}/chinese-info?romaji=${encodeURIComponent(romaji)}&native=${encodeURIComponent(native)}&english=${encodeURIComponent(english)}&description=${encodeURIComponent(desc)}&lang=${targetLang}${refreshParam}`, { signal: controller.signal })
-      .then(r => r.json())
+    fetchJsonWithRetry(`/api/anime/${targetId}/chinese-info?romaji=${encodeURIComponent(romaji)}&native=${encodeURIComponent(native)}&english=${encodeURIComponent(english)}&description=${encodeURIComponent(desc)}&lang=${targetLang}${refreshParam}`, { signal: controller.signal }, { retries: 1, retryDelayMs: 700 })
       .then(d => {
         if (latestAnimeIdRef.current === targetId && d.success) {
           setChineseInfo(d);

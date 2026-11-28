@@ -745,7 +745,8 @@ export default function VideoPlayer({
             anilistId: anime?.id,
             season: anime?.seasonNumber || anime?.season || 1,
             synonyms: anime?.synonyms || [],
-            trailer: anime?.trailer || null
+            trailer: anime?.trailer || null,
+            lang: (typeof localStorage !== 'undefined' && localStorage.getItem('aniflix_lang')) || 'zh-TW'
           })
         }).then(r => r.json());
 
@@ -2151,9 +2152,12 @@ export default function VideoPlayer({
                       : [
                           { id: 'auto', label: '自動線路 (推薦)', badge: 'Auto' },
                           { id: 'anime1', label: 'Anime1.me (1080p MP4)', badge: '繁中' },
+                          { id: '5dm', label: '5dm.dev (五彈幕 / 多線路)', badge: '繁中' },
+                          { id: 'bahamut', label: '巴哈姆特動畫瘋 (台灣 HLS)', badge: '動畫瘋' },
+                          { id: 'hianime', label: 'HiAnime (國際 HLS)', badge: '多語' },
+                          { id: 'allanime', label: 'AllAnime (ani-cli 引擎)', badge: 'ani-cli' },
                           { id: 'gogoanime', label: 'Gogoanime (HD 雙語 / HLS)', badge: '極速' },
                           { id: 'framextv', label: 'FramexTV (HD 內嵌)', badge: '備用' },
-                          { id: 'hianime', label: 'HiAnime (國際 HLS)', badge: '多語' },
                           ...(hasYouTubeSeries ? [{ id: 'youtube', label: 'YouTube (正版系列影集)', badge: 'YouTube' }] : [])
                         ]
                     ).filter(s => s.id !== 'youtube' || hasYouTubeSeries)).map(s => (
@@ -2815,9 +2819,12 @@ export default function VideoPlayer({
                 {[
                   { id: 'auto', name: '自動線路 (推薦)' },
                   { id: 'anime1', name: 'Anime1 (繁中 MP4 / HLS)' },
+                  { id: '5dm', name: '5dm.dev (五彈幕 / 繁簡中)' },
+                  { id: 'bahamut', name: '巴哈姆特動畫瘋 (繁中)' },
+                  { id: 'hianime', name: 'HiAnime (國際多語)' },
+                  { id: 'allanime', name: 'AllAnime (ani-cli 引擎)' },
                   { id: 'gogoanime', name: 'Gogoanime (HD 雙語 / 極速)' },
                   { id: 'framextv', name: 'FramexTV (HD 多伺服器)' },
-                  { id: 'hianime', name: 'HiAnime (國際多語)' },
                   ...(hasYouTubeSeries ? [{ id: 'youtube', name: 'YouTube (正版系列影集)' }] : [])
                 ].filter(s => (s.id !== 'youtube' || hasYouTubeSeries) && s.id !== activeSource).map(s => (
                   <button
@@ -3563,10 +3570,10 @@ export default function VideoPlayer({
                 >
                   <Radio className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden xs:inline">
-                    {activeSource === 'anime1' ? 'Anime1' : activeSource === 'gogoanime' ? 'GogoAnime' : activeSource === 'framextv' ? 'FramexTV' : activeSource === 'hianime' ? 'HiAnime' : activeSource === 'youtube' ? 'YouTube' : '自動線路'}
+                    {activeSource === 'anime1' ? 'Anime1' : activeSource === '5dm' ? '5dm.dev' : activeSource === 'bahamut' ? '動畫瘋' : activeSource === 'allanime' ? 'AllAnime' : activeSource === 'gogoanime' ? 'GogoAnime' : activeSource === 'framextv' ? 'FramexTV' : activeSource === 'hianime' ? 'HiAnime' : activeSource === 'youtube' ? 'YouTube' : '自動線路'}
                   </span>
                   <span className="xs:hidden">
-                    {activeSource === 'anime1' ? 'A1' : activeSource === 'gogoanime' ? 'Gogo' : activeSource === 'framextv' ? 'FX' : activeSource === 'hianime' ? 'HA' : activeSource === 'youtube' ? 'YT' : '線路'}
+                    {activeSource === 'anime1' ? 'A1' : activeSource === '5dm' ? '5dm' : activeSource === 'bahamut' ? '巴哈' : activeSource === 'allanime' ? 'AA' : activeSource === 'gogoanime' ? 'Gogo' : activeSource === 'framextv' ? 'FX' : activeSource === 'hianime' ? 'HA' : activeSource === 'youtube' ? 'YT' : '線路'}
                   </span>
                 </button>
 
@@ -3583,9 +3590,12 @@ export default function VideoPlayer({
                       : [
                           { id: 'auto', label: '自動線路 (Auto Failover)', badge: '推薦' },
                           { id: 'anime1', label: 'Anime1.me (1080p MP4)', badge: '繁中' },
+                          { id: '5dm', label: '5dm.dev (五彈幕 / 繁簡中)', badge: '繁中' },
+                          { id: 'bahamut', label: '巴哈姆特動畫瘋 (台灣 HLS)', badge: '動畫瘋' },
+                          { id: 'hianime', label: 'HiAnime (HD HLS)', badge: '國際' },
+                          { id: 'allanime', label: 'AllAnime (ani-cli 引擎)', badge: 'ani-cli' },
                           { id: 'gogoanime', label: 'Gogoanime (HD 雙語 / HLS & Embed)', badge: '極速' },
                           { id: 'framextv', label: 'FramexTV (HD HLS)', badge: '備用' },
-                          { id: 'hianime', label: 'HiAnime (HD HLS)', badge: '國際' },
                           ...(hasYouTubeSeries ? [{ id: 'youtube', label: 'YouTube (正版系列影集 / 雙語)', badge: 'YouTube' }] : [])
                         ]
                     ).filter(src => src.id !== 'youtube' || hasYouTubeSeries)).map((src) => (
