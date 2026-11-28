@@ -263,18 +263,62 @@ export default function SettingsModal({
   const [saved, setSaved] = useState(false);
   const [bahamutCookie, setBahamutCookie] = useState('');
   const [bahamutSaved, setBahamutSaved] = useState(false);
+  const [enabledSources, setEnabledSources] = useState({
+    anime1: true,
+    '5dm': true,
+    bahamut: false,
+    hianime: true,
+    allanime: true,
+    gogoanime: true,
+    framextv: true,
+    webembed: true
+  });
+  const [enableWebEmbedFallback, setEnableWebEmbedFallback] = useState(true);
+  const [customEmbedTemplate, setCustomEmbedTemplate] = useState('');
+  const [sourceSettingsSaved, setSourceSettingsSaved] = useState(false);
 
   useEffect(() => {
     if (!isOpen) return;
     fetch('/api/settings')
       .then(r => r.json())
       .then(d => {
-        if (d?.success && typeof d.bahamutCookie === 'string') {
-          setBahamutCookie(d.bahamutCookie);
+        if (d?.success) {
+          if (typeof d.bahamutCookie === 'string') setBahamutCookie(d.bahamutCookie);
+          if (d.enabledSources && typeof d.enabledSources === 'object') {
+            setEnabledSources(prev => ({ ...prev, ...d.enabledSources }));
+          }
+          if (typeof d.enableWebEmbedFallback === 'boolean') {
+            setEnableWebEmbedFallback(d.enableWebEmbedFallback);
+          }
+          if (typeof d.customEmbedTemplate === 'string') {
+            setCustomEmbedTemplate(d.customEmbedTemplate);
+          }
         }
       })
       .catch(() => {});
   }, [isOpen]);
+
+  const handleSaveSourceSettings = async (patch = {}) => {
+    const nextEnabled = patch.enabledSources || enabledSources;
+    const nextFallback = patch.enableWebEmbedFallback !== undefined ? patch.enableWebEmbedFallback : enableWebEmbedFallback;
+    const nextTemplate = patch.customEmbedTemplate !== undefined ? patch.customEmbedTemplate : customEmbedTemplate;
+    setEnabledSources(nextEnabled);
+    setEnableWebEmbedFallback(nextFallback);
+    setCustomEmbedTemplate(nextTemplate);
+    try {
+      await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabledSources: nextEnabled,
+          enableWebEmbedFallback: nextFallback,
+          customEmbedTemplate: nextTemplate
+        })
+      });
+      setSourceSettingsSaved(true);
+      setTimeout(() => setSourceSettingsSaved(false), 1600);
+    } catch {}
+  };
 
   const handleSaveBahamutCookie = async (val = bahamutCookie) => {
     try {
@@ -940,6 +984,102 @@ export default function SettingsModal({
               </div>
             </div>
 
+            {/* Streaming Sources Safety & Backup Web Embed Settings */}
+            <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-5 space-y-4 shadow-inner">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h4 className="text-sm font-bold text-white flex items-center gap-2">
+                    <span>串流來源管理與 IP 安全保護</span>
+                    {sourceSettingsSaved && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
+                        已儲存 ✓
+                      </span>
+                    )}
+                  </h4>
+                  <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
+                    控制自動線路 (Auto Failover) 會嘗試哪些來源。巴哈姆特動畫瘋預設關閉以避免觸發 <code className="text-zinc-200 bg-zinc-800 px-1 py-0.5 rounded">code=1018</code> IP 封鎖。
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {[
+                  { id: 'anime1', label: 'Anime1', tag: '繁中' },
+                  { id: '5dm', label: '5dm.dev', tag: '繁中 MP4' },
+                  { id: 'hianime', label: 'HiAnime', tag: '國際 HLS' },
+                  { id: 'allanime', label: 'Miruro', tag: 'ani-cli' },
+                  { id: 'gogoanime', label: 'Gogoanime', tag: '雙語' },
+                  { id: 'framextv', label: 'FramexTV', tag: '備用' },
+                  { id: 'webembed', label: '備用網頁', tag: 'Embed' },
+                  { id: 'bahamut', label: '動畫瘋 API', tag: 'IP 保護' }
+                ].map(item => {
+                  const isOn = Boolean(enabledSources[item.id]);
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => handleSaveSourceSettings({
+                        enabledSources: { ...enabledSources, [item.id]: !isOn }
+                      })}
+                      className={`px-2.5 py-2 rounded-xl border text-left transition-all cursor-pointer flex flex-col gap-0.5 ${
+                        isOn
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-white'
+                          : 'bg-zinc-950/70 border-zinc-800 text-zinc-500 hover:text-zinc-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-bold truncate">{item.label}</span>
+                        <span className={`w-2 h-2 rounded-full shrink-0 ${isOn ? 'bg-emerald-400' : 'bg-zinc-600'}`} />
+                      </div>
+                      <span className="text-[10px] opacity-75">{item.tag} · {isOn ? '啟用' : '停用'}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="pt-3 border-t border-zinc-800/80 space-y-3">
+                <div className="flex items-center justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-white">自動啟用備用網頁內嵌播放器 (Web Embed Fallback)</div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5">當所有直接串流 (HLS / MP4) 失敗時，自動切換至內嵌網頁播放器繼續觀看。</div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={enableWebEmbedFallback}
+                    onClick={() => handleSaveSourceSettings({ enableWebEmbedFallback: !enableWebEmbedFallback })}
+                    className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+                      enableWebEmbedFallback ? 'bg-emerald-500' : 'bg-zinc-700'
+                    }`}
+                  >
+                    <span className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition ${enableWebEmbedFallback ? 'translate-x-5' : 'translate-x-0'}`} />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-semibold text-zinc-300">
+                    自訂備用內嵌播放網址範本（選填，留空使用內建 VidLink 內嵌）
+                  </label>
+                  <div className="flex flex-col sm:flex-row gap-2">
+                    <input
+                      type="text"
+                      value={customEmbedTemplate}
+                      onChange={(e) => setCustomEmbedTemplate(e.target.value)}
+                      placeholder="例如：https://vidlink.pro/anime/{anilistId}/{episode}/{mode}"
+                      className="flex-1 bg-zinc-950 border border-zinc-700/80 rounded-xl px-3 py-2 text-xs text-white placeholder-zinc-500 focus:outline-none focus:border-emerald-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleSaveSourceSettings({ customEmbedTemplate })}
+                      className="px-3.5 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-xs font-bold border border-zinc-700 transition-colors cursor-pointer shrink-0"
+                    >
+                      儲存範本
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
             {/* Optional Bahamut (ani.gamer.com.tw) VIP Cookie Setting */}
             <div className="bg-zinc-900/90 border border-zinc-800 rounded-2xl p-5 space-y-3 shadow-inner">
               <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -951,7 +1091,7 @@ export default function SettingsModal({
                     </span>
                   </h4>
                   <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
-                    填入您的 <code className="text-zinc-200 bg-zinc-800 px-1 py-0.5 rounded">BAHAENUR</code> Cookie 可免除廣告等待並直接播放 1080p 正版繁中串流（需台灣網路環境；若非台灣 IP，自動線路會自動切換至其他來源）。
+                    填入您的巴哈姆特 <code className="text-zinc-200 bg-zinc-800 px-1 py-0.5 rounded">BAHAID</code> + <code className="text-zinc-200 bg-zinc-800 px-1 py-0.5 rounded">BAHARUNE</code>（或完整 Cookie 字串）可免除廣告等待並直接播放 1080p 正版繁中串流（需台灣網路環境；若非台灣 IP，自動線路會自動切換至其他來源）。
                   </p>
                 </div>
               </div>
@@ -1594,24 +1734,30 @@ export default function SettingsModal({
 
             {/* Plugin Cards Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              {envStatus?.tools && Object.values(envStatus.tools).map((tool) => (
+              {envStatus?.tools && Object.values(envStatus.tools)
+                .filter((tool) => !(tool.desktopOnly && !isElectron && !platformInfo.supportsLocalMpv))
+                .map((tool) => (
                 <div 
                   key={tool.name}
                   className={`p-3 rounded-xl border flex items-center justify-between ${
                     tool.installed 
-                      ? 'bg-zinc-900/80 border-zinc-800' 
-                      : 'bg-red-950/20 border-red-800/40'
+                      ? 'bg-zinc-900/80 border-emerald-800/40' 
+                      : 'bg-zinc-900/50 border-zinc-800/80'
                   }`}
                 >
                   <div className="min-w-0 pr-2">
                     <div className="flex items-center gap-2">
                       <span className="font-bold text-xs text-white">{tool.name}</span>
-                      <span className="text-[10px] bg-zinc-800 text-zinc-400 px-1.5 py-0.2 rounded font-semibold border border-zinc-700/40">
+                      <span className={`text-[10px] px-1.5 py-0.2 rounded font-semibold border ${
+                        tool.installed
+                          ? 'bg-emerald-950/60 text-emerald-300 border-emerald-700/40'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700/40'
+                      }`}>
                         {tool.installed ? '已就緒' : '選配'}
                       </span>
                     </div>
                     <p className="text-[11px] text-zinc-400 truncate mt-0.5 font-mono">
-                      {tool.version || (tool.installed ? 'Installed' : '未安裝 (選配)')}
+                      {tool.installed ? (tool.version || 'Installed') : (tool.purpose || '未安裝（選配）')}
                     </p>
                   </div>
 

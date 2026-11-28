@@ -142,7 +142,7 @@ async function resolveFromAnime1Me(queryList, epNum) {
       const searchUrl = `https://anime1.me/?s=${encodeURIComponent(q)}`;
       const searchRes = await fetch(searchUrl, {
         headers: { 'User-Agent': USER_AGENT, 'Referer': REFERER_ME },
-        signal: AbortSignal.timeout(5000)
+        signal: AbortSignal.timeout(3500)
       });
 
       if (!searchRes.ok) continue;
@@ -285,6 +285,10 @@ async function resolveFromAnime1Me(queryList, epNum) {
       };
     } catch (err) {
       console.warn(`[Anime1.me] Search failed for "${q}":`, err.message);
+      // Bail immediately on timeout/abort so Anime1.one fallback runs without burning 15s
+      if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+        break;
+      }
     }
   }
 
@@ -394,18 +398,30 @@ export async function resolveAnime1Stream({ title, candidates = [], episode = 1 
     return anime1Cache.get(cacheKey);
   }
 
-  // 1. Try Anime1.me (Primary modern seasonal 1080p MP4)
-  const meResult = await resolveFromAnime1Me(queryList, epNum);
-  if (meResult) {
-    anime1Cache.set(cacheKey, meResult);
-    return meResult;
-  }
+  // Run Anime1.me and Anime1.one in parallel so an Anime1.me timeout never stalls Anime1.one.
+  // Prefer Anime1.me if it resolves quickly; otherwise return whichever succeeds first.
+  const mePromise = resolveFromAnime1Me(queryList, epNum).catch(() => null);
+  const onePromise = resolveFromAnime1One(queryList, epNum).catch(() => null);
 
-  // 2. Try Anime1.one (Secondary classic long-running series archive)
-  const oneResult = await resolveFromAnime1One(queryList, epNum);
-  if (oneResult) {
-    anime1Cache.set(cacheKey, oneResult);
-    return oneResult;
+  const firstHit = await new Promise((resolve) => {
+    let settled = false;
+    let remaining = 2;
+    const onDone = (res) => {
+      remaining--;
+      if (!settled && res) {
+        settled = true;
+        resolve(res);
+      } else if (!settled && remaining === 0) {
+        resolve(null);
+      }
+    };
+    mePromise.then(onDone);
+    onePromise.then(onDone);
+  });
+
+  if (firstHit) {
+    anime1Cache.set(cacheKey, firstHit);
+    return firstHit;
   }
 
   return {

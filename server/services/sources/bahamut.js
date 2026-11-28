@@ -1,4 +1,5 @@
 // server/services/sources/bahamut.js - ani.gamer.com.tw (巴哈姆特動畫瘋) Stream Resolver
+// Follows miyouzi/aniGamerPlus handshake: animeVideo.php -> getdeviceid -> token -> unlock -> checklock -> videoStart -> video_src.php / mobile_app v3 m3u8.php
 import crypto from 'node:crypto';
 import * as OpenCC from 'opencc-js';
 import { BoundedCache } from '../cache.js';
@@ -8,6 +9,7 @@ import { verifyTitleMatch } from './anime1.js';
 const s2tw = OpenCC.Converter({ from: 'cn', to: 'tw' });
 
 const BASE_URL = 'https://ani.gamer.com.tw';
+const API_URL = 'https://api.gamer.com.tw';
 const REFERER = 'https://ani.gamer.com.tw/';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -74,9 +76,22 @@ function mergeCookies(existing = '', res) {
 function normalizeUserCookie(rawCookie = '') {
   const trimmed = String(rawCookie || '').trim();
   if (!trimmed) return '';
-  // Allow user to paste either raw BAHAENUR value or full Cookie header string
   if (trimmed.includes('=')) return trimmed;
-  return `BAHAENUR=${trimmed}`;
+  return `BAHARUNE=${trimmed}; BAHAENUR=${trimmed}`;
+}
+
+function hasVipCookie(cookieStr = '') {
+  return /(?:BAHARUNE|BAHAENUR|BAHAID)=/i.test(cookieStr);
+}
+
+function randomHash(len = 12) {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  const bytes = crypto.randomBytes(len);
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
 }
 
 async function searchBahamut(queries) {
@@ -97,15 +112,18 @@ async function searchBahamut(queries) {
       if (!res.ok) continue;
       const html = await res.text();
 
-      // Match search result cards: <a href="animeRef.php?sn=12345" ...> ... <p class="theme-name">Title</p>
-      const cardRegex = /<a[^>]+href="(anime(?:Ref|Video)\.php\?sn=(\d+))"[^>]*>([\s\S]*?)<\/a>/gi;
+      const cardRegex = /<a[^>]+href=["'](anime(?:Ref|Video)\.php\?sn=(\d+))["'][^>]*>([\s\S]*?)<\/a>/gi;
       const items = [];
       let m;
       while ((m = cardRegex.exec(html)) !== null) {
         const sn = m[2];
         const inner = m[3];
-        const nameMatch = inner.match(/class="theme-name"[^>]*>([\s\S]*?)<\/p>/i);
-        const titleText = (nameMatch ? nameMatch[1] : inner).replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+        const nameMatch = inner.match(/class=["'][^"']*theme-name[^"']*["'][^>]*>([\s\S]*?)<\/p>/i);
+        const altMatch = inner.match(/alt=["']([^"']+)["']/i);
+        const titleText = (nameMatch ? nameMatch[1] : (altMatch ? altMatch[1] : inner))
+          .replace(/<[^>]*>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
         if (!titleText) continue;
         items.push({
           sn,
@@ -150,11 +168,10 @@ async function getEpisodeSnMap(refSn, cookieStr = '') {
   const html = await res.text();
 
   const epMap = new Map();
-  // Parse <section class="season"> episode links: <a href="?sn=12345">1</a>
-  const seasonBlockMatch = html.match(/<section[^>]*class="season"[^>]*>([\s\S]*?)<\/section>/i);
+  const seasonBlockMatch = html.match(/<section[^>]*class=["']season["'][^>]*>([\s\S]*?)<\/section>/i);
   const searchArea = seasonBlockMatch ? seasonBlockMatch[1] : html;
 
-  const epRegex = /<a[^>]+href="\?sn=(\d+)"[^>]*>([\s\S]*?)<\/a>/gi;
+  const epRegex = /<a[^>]+href=["']\?sn=(\d+)["'][^>]*>([\s\S]*?)<\/a>/gi;
   let m;
   while ((m = epRegex.exec(searchArea)) !== null) {
     const epSn = m[1];
@@ -167,7 +184,6 @@ async function getEpisodeSnMap(refSn, cookieStr = '') {
     }
   }
 
-  // Fallback for single-episode movies/OVAs
   if (epMap.size === 0 && currentSnMatch) {
     epMap.set('1', currentSnMatch[1]);
   }
@@ -186,130 +202,213 @@ export async function resolveBahamutStream({
 }) {
   const queries = buildTwQueries(title, candidates);
   if (queries.length === 0) {
-    return { success: false, error: '巴哈姆特動畫瘋缺少搜尋關鍵字' };
+    return { success: false, reasonCode: 'INVALID_QUERY', error: '巴哈姆特動畫瘋缺少搜尋關鍵字' };
   }
 
   let cookies = normalizeUserCookie(bahamutCookie);
+  const externalSearchUrl = `${BASE_URL}/search.php?keyword=${encodeURIComponent(queries[0] || title || '')}`;
+
+  // IP-safety guard: Never send unauthenticated automated requests to ani.gamer.com.tw
+  // (rapid guest handshake requests trigger Bahamut's code=1018 IP lock).
+  if (!hasVipCookie(cookies)) {
+    return {
+      success: false,
+      requiresVipCookie: true,
+      reasonCode: 'VIP_REQUIRED',
+      externalSearchUrl,
+      error: '為保護您的 IP 免受巴哈姆特防機器人鎖定 (code=1018)，未填入巴哈姆特帳號 Cookie 時不會自動發送請求。請在「設定」填入您的 BAHAID + BAHARUNE Cookie，或直接點擊下方前往動畫瘋原站觀看。'
+    };
+  }
 
   try {
     const matched = await searchBahamut(queries);
     if (!matched?.sn) {
-      return { success: false, error: `巴哈姆特動畫瘋查無《${title}》` };
+      return {
+        success: false,
+        reasonCode: 'NOT_FOUND',
+        externalSearchUrl,
+        error: `巴哈姆特動畫瘋查無《${title}》`
+      };
     }
 
     const epMap = await getEpisodeSnMap(matched.sn, cookies);
     const epSn = epMap.get(String(episode));
     if (!epSn) {
-      return { success: false, error: `巴哈姆特動畫瘋找不到《${matched.title}》第 ${episode} 集` };
+      return {
+        success: false,
+        reasonCode: 'EPISODE_NOT_FOUND',
+        externalSearchUrl: `${BASE_URL}/animeRef.php?sn=${matched.sn}`,
+        error: `巴哈姆特動畫瘋找不到《${matched.title}》第 ${episode} 集`
+      };
     }
+
+    const videoPageUrl = `${BASE_URL}/animeVideo.php?sn=${epSn}`;
+    const apiHeaders = () => ({
+      'User-Agent': USER_AGENT,
+      'Referer': videoPageUrl,
+      'Origin': BASE_URL,
+      ...(cookies ? { 'Cookie': cookies } : {})
+    });
+
+    // Step 0 (aniGamerPlus): Bootstrap session cookies (nologinuser) from animeVideo.php to prevent code 1007
+    try {
+      const bootRes = await fetch(videoPageUrl, {
+        headers: { 'User-Agent': USER_AGENT, 'Referer': REFERER, ...(cookies ? { 'Cookie': cookies } : {}) },
+        signal: AbortSignal.timeout(5000)
+      });
+      cookies = mergeCookies(cookies, bootRes);
+    } catch {}
 
     // Step 1: Obtain deviceId
     const devRes = await fetch(`${BASE_URL}/ajax/getdeviceid.php`, {
-      headers: {
-        'User-Agent': USER_AGENT,
-        'Referer': `${BASE_URL}/animeVideo.php?sn=${epSn}`,
-        ...(cookies ? { 'Cookie': cookies } : {})
-      },
+      headers: apiHeaders(),
       signal: AbortSignal.timeout(5000)
     });
     if (!devRes.ok) {
-      return { success: false, error: `動畫瘋無法取得裝置驗證碼 (HTTP ${devRes.status})` };
+      return {
+        success: false,
+        statusCode: devRes.status,
+        reasonCode: `HTTP_${devRes.status}`,
+        externalSearchUrl: videoPageUrl,
+        error: `動畫瘋無法取得裝置驗證碼 (HTTP ${devRes.status})`
+      };
     }
     cookies = mergeCookies(cookies, devRes);
-    const devJson = await devRes.json();
+    const devJson = await devRes.json().catch(() => ({}));
     const deviceId = devJson?.deviceid;
     if (!deviceId) {
-      return { success: false, error: '動畫瘋未回傳有效裝置 ID' };
+      return {
+        success: false,
+        reasonCode: 'NO_DEVICE_ID',
+        externalSearchUrl: videoPageUrl,
+        error: '動畫瘋未回傳有效裝置 ID'
+      };
     }
 
-    // Step 2: Request playback token
-    const hash = crypto.randomBytes(6).toString('hex');
+    // Step 2: Request playback token (with 12-char hash per aniGamerPlus)
     const tokenRes = await fetch(
-      `${BASE_URL}/ajax/token.php?adID=0&sn=${encodeURIComponent(epSn)}&device=${encodeURIComponent(deviceId)}&hash=${hash}`,
-      {
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Referer': `${BASE_URL}/animeVideo.php?sn=${epSn}`,
-          'Origin': BASE_URL,
-          ...(cookies ? { 'Cookie': cookies } : {})
-        },
-        signal: AbortSignal.timeout(5000)
-      }
+      `${BASE_URL}/ajax/token.php?adID=0&sn=${encodeURIComponent(epSn)}&device=${encodeURIComponent(deviceId)}&hash=${randomHash(12)}`,
+      { headers: apiHeaders(), signal: AbortSignal.timeout(5000) }
     );
     cookies = mergeCookies(cookies, tokenRes);
     const tokenData = await tokenRes.json().catch(() => ({}));
 
     if (tokenData?.error) {
-      const code = tokenData.error.code;
+      const code = Number(tokenData.error.code);
       const msg = tokenData.error.message || '無法播放此影片';
-      // 1001 / region errors -> clean message for Auto Failover
+      if (code === 1018 || /異常使用行為|停止提供服務/i.test(msg)) {
+        return {
+          success: false,
+          ipBlocked: true,
+          reasonCode: 'IP_BLOCKED_1018',
+          externalSearchUrl: videoPageUrl,
+          error: `巴哈姆特動畫瘋暫時封鎖此 IP (code=1018: ${msg})。已自動暫停動畫瘋請求 24 小時以保護您的網路；若使用浮動 IP 可重啟數據機換 IP，或直接切換其他來源。`
+        };
+      }
+      if (code === 1016 || /限制級|須登入/i.test(msg)) {
+        return {
+          success: false,
+          requiresLogin: true,
+          reasonCode: 'LOGIN_REQUIRED_18',
+          externalSearchUrl: videoPageUrl,
+          error: `巴哈姆特動畫瘋播放受限 (code=1016: 本作為 18+ 限制級，須在「設定」填入已通過年齡驗證的巴哈姆特帳號 Cookie)。`
+        };
+      }
       if (code === 1001 || /台灣|地區|region|ip/i.test(msg)) {
         return {
           success: false,
           geoBlocked: true,
+          reasonCode: 'GEO_BLOCKED',
+          externalSearchUrl: videoPageUrl,
           error: `巴哈姆特動畫瘋僅限台灣地區 IP 播放 (${msg})。`
         };
       }
       return {
         success: false,
-        error: `巴哈姆特動畫瘋播放受限 (${msg})`
+        reasonCode: 'TOKEN_RESTRICTED',
+        externalSearchUrl: videoPageUrl,
+        error: `巴哈姆特動畫瘋播放受限 (code=${code}: ${msg})`
       };
     }
 
-    // Step 3: Check if ad gate is required (non-VIP accounts return time > 0)
-    const adWaitSec = Number(tokenData?.time || 0);
-    if (adWaitSec > 0 && !cookies.includes('BAHAENUR=')) {
+    // Step 3 (aniGamerPlus web handshake): unlock -> checklock -> unlock -> videoStart
+    try {
+      const u1 = await fetch(`${BASE_URL}/ajax/unlock.php?sn=${encodeURIComponent(epSn)}&ttl=0`, { headers: apiHeaders(), signal: AbortSignal.timeout(4000) });
+      cookies = mergeCookies(cookies, u1);
+      const cl = await fetch(`${BASE_URL}/ajax/checklock.php?device=${encodeURIComponent(deviceId)}&sn=${encodeURIComponent(epSn)}`, { headers: apiHeaders(), signal: AbortSignal.timeout(4000) });
+      cookies = mergeCookies(cookies, cl);
+      const u2 = await fetch(`${BASE_URL}/ajax/unlock.php?sn=${encodeURIComponent(epSn)}&ttl=0`, { headers: apiHeaders(), signal: AbortSignal.timeout(4000) });
+      cookies = mergeCookies(cookies, u2);
+      const vs = await fetch(`${BASE_URL}/ajax/videoStart.php?sn=${encodeURIComponent(epSn)}`, { headers: apiHeaders(), signal: AbortSignal.timeout(4000) });
+      cookies = mergeCookies(cookies, vs);
+    } catch {}
+
+    // Step 4: Non-VIP accounts require Bahamut's 25-30s ad timer before video_src returns a playlist
+    if (!tokenData?.vip && !hasVipCookie(cookies)) {
       return {
         success: false,
         requiresVipCookie: true,
-        error: `巴哈姆特動畫瘋免費觀看需等待 ${adWaitSec} 秒廣告驗證。請在「設定」填入您的巴哈姆特 VIP Cookie (BAHAENUR) 以直接播放 1080p，或切換其他線路。`
+        reasonCode: 'VIP_REQUIRED',
+        externalSearchUrl: videoPageUrl,
+        error: `巴哈姆特動畫瘋《${matched.title}》第 ${episode} 集為免費模式（需觀看約 25 秒廣告）。請在「設定」填入您的巴哈姆特 Cookie (BAHAID + BAHARUNE) 以免廣告播放 1080p，或點擊下方前往動畫瘋原站觀看。`
       };
     }
 
-    // Step 4: Fetch M3U8 playlist
-    const m3u8Res = await fetch(
-      `${BASE_URL}/ajax/m3u8.php?sn=${encodeURIComponent(epSn)}&device=${encodeURIComponent(deviceId)}`,
-      {
-        headers: {
-          'User-Agent': USER_AGENT,
-          'Referer': `${BASE_URL}/animeVideo.php?sn=${epSn}`,
-          'Origin': BASE_URL,
-          ...(cookies ? { 'Cookie': cookies } : {})
-        },
-        signal: AbortSignal.timeout(6000)
-      }
-    );
-    cookies = mergeCookies(cookies, m3u8Res);
-    const m3u8Data = await m3u8Res.json().catch(() => ({}));
-    const srcUrl = m3u8Data?.src || '';
+    // Step 5 (aniGamerPlus): Fetch master playlist from v1 video_src.php, fallback to mobile_app v3 m3u8.php
+    let srcUrl = '';
+    try {
+      const v1Res = await fetch(
+        `${API_URL}/anime/v1/video_src.php?videoSn=${encodeURIComponent(epSn)}&deviceid=${encodeURIComponent(deviceId)}&deviceTypeUseCases=1`,
+        { headers: apiHeaders(), signal: AbortSignal.timeout(6000) }
+      );
+      cookies = mergeCookies(cookies, v1Res);
+      const v1Data = await v1Res.json().catch(() => ({}));
+      srcUrl = v1Data?.data?.srcUseCases?.[0]?.src?.playlist || v1Data?.data?.src || '';
+    } catch {}
+
+    if (!srcUrl || !srcUrl.startsWith('http')) {
+      try {
+        const v3Res = await fetch(
+          `${API_URL}/mobile_app/anime/v3/m3u8.php?videoSn=${encodeURIComponent(epSn)}&device=${encodeURIComponent(deviceId)}`,
+          { headers: apiHeaders(), signal: AbortSignal.timeout(6000) }
+        );
+        cookies = mergeCookies(cookies, v3Res);
+        const v3Data = await v3Res.json().catch(() => ({}));
+        srcUrl = v3Data?.data?.src || v3Data?.src || '';
+      } catch {}
+    }
 
     if (!srcUrl || !srcUrl.startsWith('http')) {
       return {
         success: false,
-        error: m3u8Data?.error?.message || `巴哈姆特動畫瘋未回傳《${matched.title}》第 ${episode} 集的 HLS 串流（可能需台灣 IP 或登入 Cookie）。`
+        reasonCode: 'NO_PLAYLIST',
+        externalSearchUrl: videoPageUrl,
+        error: `巴哈姆特動畫瘋未回傳《${matched.title}》第 ${episode} 集的 HLS 串流（請確認 Cookie 有效且為台灣 IP）。`
       };
     }
 
-    const cookieParam = cookies ? `&cookies=${encodeURIComponent(cookies)}` : '';
-    const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(srcUrl)}&referer=${encodeURIComponent(REFERER)}${cookieParam}`;
+    const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(srcUrl)}&referer=${encodeURIComponent(REFERER)}`;
 
     return {
       success: true,
       animeTitle: matched.title || title,
       episode: Number(episode),
       mode: 'sub',
-      serverName: cookies.includes('BAHAENUR=')
-        ? '巴哈姆特動畫瘋 (VIP 1080p HLS / 繁中)'
-        : '巴哈姆特動畫瘋 (HLS / 繁中)',
+      serverName: tokenData?.vip ? '巴哈姆特動畫瘋 (VIP 1080p HLS / 繁中)' : '巴哈姆特動畫瘋 (HLS / 繁中)',
       streamUrl: srcUrl,
       proxiedStreamUrl,
       subtitles: [],
       proxiedSubtitles: [],
-      referer: REFERER,
-      cookies
+      referer: REFERER
     };
   } catch (err) {
-    return { success: false, error: `巴哈姆特動畫瘋解析失敗: ${err.message}` };
+    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    return {
+      success: false,
+      reasonCode: isTimeout ? 'TIMEOUT' : 'EXCEPTION',
+      externalSearchUrl,
+      error: `巴哈姆特動畫瘋解析失敗: ${err.message}`
+    };
   }
 }
 

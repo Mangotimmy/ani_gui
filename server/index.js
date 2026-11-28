@@ -64,13 +64,27 @@ const USER_DATA_DIR = process.env.ANIFLIX_USER_DATA ||
 
 const SETTINGS_FILE = path.join(USER_DATA_DIR, 'settings.json');
 
+const DEFAULT_ENABLED_SOURCES = {
+  anime1: true,
+  '5dm': true,
+  bahamut: false, // OFF by default to protect user IP from Bahamut code=1018
+  hianime: true,
+  allanime: true,
+  gogoanime: true,
+  framextv: true,
+  webembed: true
+};
+
 const DEFAULT_SETTINGS = {
   gpuProfile: 'igpu',          // 'igpu' | 'standard' | 'software'
   enableUpscale: false,        // false = disable AI upscaling (prevents 98% 3D load on iGPU)
   enableBackdropBlur: false,   // false = low-power UI background without GPU blur
   mpvProfile: 'igpu',          // 'igpu' | 'high-quality'
   uiScale: 1.0,                // UI scale factor (0.8 - 1.5)
-  bahamutCookie: ''            // Optional user-provided BAHAENUR cookie for ani.gamer.com.tw VIP 1080p
+  bahamutCookie: '',           // Optional user-provided BAHAID+BAHARUNE cookie for ani.gamer.com.tw
+  enabledSources: { ...DEFAULT_ENABLED_SOURCES },
+  enableWebEmbedFallback: true,
+  customEmbedTemplate: ''
 };
 
 let inMemorySettings = { ...DEFAULT_SETTINGS };
@@ -84,6 +98,10 @@ function getAppSettings() {
         ...DEFAULT_SETTINGS,
         ...inMemorySettings,
         ...parsed,
+        enabledSources: {
+          ...DEFAULT_ENABLED_SOURCES,
+          ...(parsed.enabledSources && typeof parsed.enabledSources === 'object' ? parsed.enabledSources : {})
+        },
         downloadDir: downloadManager.downloadDir,
         maxConcurrent: downloadManager.maxConcurrent
       };
@@ -598,7 +616,10 @@ app.post('/api/stream', async (req, res) => {
       synonyms,
       trailer,
       lang,
-      bahamutCookie: appSettings.bahamutCookie || ''
+      bahamutCookie: appSettings.bahamutCookie || '',
+      enabledSources: appSettings.enabledSources || DEFAULT_ENABLED_SOURCES,
+      enableWebEmbedFallback: appSettings.enableWebEmbedFallback !== false,
+      customEmbedTemplate: appSettings.customEmbedTemplate || ''
     });
     if (!streamData || streamData.success === false) {
       return res.status(200).json({
@@ -1158,10 +1179,19 @@ app.get('/api/settings', (req, res) => {
 });
 
 app.post('/api/settings', (req, res) => {
-  const { downloadDir, gpuProfile, enableUpscale, enableBackdropBlur, mpvProfile, uiScale, bahamutCookie } = req.body;
+  const {
+    downloadDir, gpuProfile, enableUpscale, enableBackdropBlur,
+    mpvProfile, uiScale, bahamutCookie, enabledSources,
+    enableWebEmbedFallback, customEmbedTemplate
+  } = req.body;
   if (downloadDir) {
     downloadManager.setDownloadDir(downloadDir);
   }
+  const current = getAppSettings();
+  const mergedEnabledSources = (enabledSources && typeof enabledSources === 'object')
+    ? { ...DEFAULT_ENABLED_SOURCES, ...(current.enabledSources || {}), ...enabledSources }
+    : undefined;
+
   const updated = saveAppSettings({
     ...(downloadDir ? { downloadDir } : {}),
     ...(gpuProfile !== undefined ? { gpuProfile } : {}),
@@ -1169,7 +1199,10 @@ app.post('/api/settings', (req, res) => {
     ...(enableBackdropBlur !== undefined ? { enableBackdropBlur } : {}),
     ...(mpvProfile !== undefined ? { mpvProfile } : {}),
     ...(uiScale !== undefined ? { uiScale: Math.max(0.6, Math.min(2.0, Number(uiScale) || 1.0)) } : {}),
-    ...(bahamutCookie !== undefined ? { bahamutCookie: String(bahamutCookie || '').trim() } : {})
+    ...(bahamutCookie !== undefined ? { bahamutCookie: String(bahamutCookie || '').trim() } : {}),
+    ...(mergedEnabledSources ? { enabledSources: mergedEnabledSources } : {}),
+    ...(enableWebEmbedFallback !== undefined ? { enableWebEmbedFallback: Boolean(enableWebEmbedFallback) } : {}),
+    ...(customEmbedTemplate !== undefined ? { customEmbedTemplate: String(customEmbedTemplate || '').trim() } : {})
   });
   res.json({ success: true, ...updated });
 });

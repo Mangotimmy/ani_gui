@@ -40,7 +40,7 @@ export default function DownloadManager({
                   </span>
                 )}
               </h2>
-              <p className="text-[11px] text-zinc-400">ani-cli • yt-dlp • aria2c</p>
+              <p className="text-[11px] text-zinc-400">yt-dlp • ffmpeg • aria2c</p>
             </div>
           </div>
 

@@ -325,6 +325,8 @@ export default function VideoPlayer({
   const [isMp4, setIsMp4] = useState(false);
   const [embedMeta, setEmbedMeta] = useState(null); // { watchUrl, videoId, channel, videoTitle }
   const [ytGeoBlocked, setYtGeoBlocked] = useState(false);
+  const [errorDetails, setErrorDetails] = useState(null); // { reasonCode, statusCode, externalSearchUrl, attempts: [], playbackError }
+  const [copiedDebug, setCopiedDebug] = useState(false);
   const sourceMenuRef = useRef(null);
 
   // Listen for YouTube iframe player postMessage events (e.g. error code 150/101 for geo-block)
@@ -716,9 +718,9 @@ export default function VideoPlayer({
       const timeoutId = setTimeout(() => {
         if (!isCancelled && !resolved && seq === resolveSeqRef.current) {
           setIsBuffering(false);
-          setErrorMessage(prev => prev || '串流載入逾時。您可以嘗試重新整理、欣賞官方預告片或使用外部 MPV 播放器。');
+          setErrorMessage(prev => prev || '串流載入逾時。您可以嘗試切換備用線路、使用備用網頁播放器或外部 MPV 播放器。');
         }
-      }, 12000);
+      }, 25000);
 
       try {
         const candidateTitles = [
@@ -858,12 +860,26 @@ export default function VideoPlayer({
               ? `《${displayTitleRef.current || rawTitle}》第 ${episode} 集目前尚未正式播映 (未發行)。`
               : (rawErr || '來源端查無此集數之串流資源，您可以嘗試其他集數或欣賞官方預告片。');
             setErrorMessage(friendlyErr);
+            setErrorDetails({
+              reasonCode: streamRes.data?.reasonCode || null,
+              statusCode: streamRes.data?.statusCode || null,
+              externalSearchUrl: streamRes.data?.externalSearchUrl || null,
+              attempts: Array.isArray(streamRes.data?.attemptErrors) ? streamRes.data.attemptErrors : [],
+              playbackError: null
+            });
           }
         }
       } catch (err) {
         console.error('Failed to load stream:', err);
         if (!isCancelled) {
           setErrorMessage(err.message || '網路連線異常，無法取得串流位址。');
+          setErrorDetails({
+            reasonCode: 'NETWORK_ERROR',
+            statusCode: null,
+            externalSearchUrl: null,
+            attempts: [{ source: activeSource, name: activeSource, reasonCode: 'NETWORK_ERROR', reason: err.message || '網路連線異常' }],
+            playbackError: null
+          });
         }
       } finally {
         if (!isCancelled) setIsBuffering(false);
@@ -1288,6 +1304,13 @@ export default function VideoPlayer({
               hls.destroy();
               setIsBuffering(false);
               setErrorMessage(`Playback error: ${data.details || 'stream failure'}. You can try opening with MPV.`);
+            setErrorDetails({
+              reasonCode: 'HLS_ERROR',
+              statusCode: data?.response?.code || null,
+              externalSearchUrl: null,
+              attempts: [],
+              playbackError: `${data.type || 'HLS'} / ${data.details || 'unknown'}${data?.response?.code ? ` (HTTP ${data.response.code})` : ''}`
+            });
               break;
           }
         }
@@ -2155,9 +2178,10 @@ export default function VideoPlayer({
                           { id: '5dm', label: '5dm.dev (五彈幕 / 多線路)', badge: '繁中' },
                           { id: 'bahamut', label: '巴哈姆特動畫瘋 (台灣 HLS)', badge: '動畫瘋' },
                           { id: 'hianime', label: 'HiAnime (國際 HLS)', badge: '多語' },
-                          { id: 'allanime', label: 'AllAnime (ani-cli 引擎)', badge: 'ani-cli' },
+                          { id: 'allanime', label: 'Miruro (ani-cli 引擎)', badge: 'ani-cli' },
                           { id: 'gogoanime', label: 'Gogoanime (HD 雙語 / HLS)', badge: '極速' },
                           { id: 'framextv', label: 'FramexTV (HD 內嵌)', badge: '備用' },
+                          { id: 'webembed', label: '備用網頁內嵌播放器 (Web Embed)', badge: '網頁' },
                           ...(hasYouTubeSeries ? [{ id: 'youtube', label: 'YouTube (正版系列影集)', badge: 'YouTube' }] : [])
                         ]
                     ).filter(s => s.id !== 'youtube' || hasYouTubeSeries)).map(s => (
@@ -2755,6 +2779,8 @@ export default function VideoPlayer({
               onClick={() => {
                 setYtGeoBlocked(false);
                 setErrorMessage('');
+      setErrorDetails(null);
+      setCopiedDebug(false);
                 setActiveSource('auto');
               }}
               className="w-full sm:w-auto flex items-center justify-center gap-2 bg-[#E50914] hover:bg-red-700 text-white font-bold px-5 py-2.5 rounded-xl text-xs sm:text-sm transition-all shadow-lg shadow-red-600/30 cursor-pointer active:scale-95"
@@ -2790,6 +2816,8 @@ export default function VideoPlayer({
                 onClick={() => {
                   setYtGeoBlocked(false);
                   setErrorMessage('');
+      setErrorDetails(null);
+      setCopiedDebug(false);
                   setActiveSource(s.id);
                 }}
                 className="px-3 py-1.5 rounded-lg text-xs bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 transition-all cursor-pointer"
@@ -2800,16 +2828,111 @@ export default function VideoPlayer({
           </div>
         </div>
       ) : errorMessage && (
-        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center p-6 bg-black/95 text-center pointer-events-auto">
-          <div className="w-14 h-14 rounded-2xl bg-red-600/20 text-[#E50914] flex items-center justify-center mb-4 border border-red-600/30 shadow-lg shadow-red-600/10">
-            {isUnreleased ? <Sparkles className="w-7 h-7 text-amber-400" /> : <AlertTriangle className="w-7 h-7" />}
+        <div className="absolute inset-0 z-50 flex flex-col items-center justify-center p-4 sm:p-6 bg-black/95 text-center pointer-events-auto overflow-y-auto">
+          <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-red-600/20 text-[#E50914] flex items-center justify-center mb-3 border border-red-600/30 shadow-lg shadow-red-600/10 shrink-0">
+            {isUnreleased ? <Sparkles className="w-6 h-6 sm:w-7 sm:h-7 text-amber-400" /> : <AlertTriangle className="w-6 h-6 sm:w-7 sm:h-7" />}
           </div>
-          <h3 className="text-xl font-black text-white mb-2">
+          <h3 className="text-lg sm:text-xl font-black text-white mb-2">
             {isUnreleased ? '🎬 本季尚未正式開播 (Coming Soon)' : '⚠️ 串流資源連線提示 (Playback Notice)'}
           </h3>
-          <p className="text-sm text-zinc-300 max-w-lg mb-4 leading-relaxed bg-zinc-900/80 p-3.5 rounded-xl border border-zinc-800">
-            {errorMessage}
-          </p>
+          <div className="text-sm text-zinc-200 max-w-xl w-full mb-3 leading-relaxed bg-zinc-900/90 p-3.5 rounded-xl border border-zinc-800 space-y-2.5 text-left">
+            <p className="text-center font-medium">{errorMessage}</p>
+
+            {/* Structured Per-Source / Playback Diagnostic Breakdown */}
+            {!isUnreleased && (errorDetails?.attempts?.length > 0 || errorDetails?.playbackError) && (
+              <div className="pt-2.5 border-t border-zinc-800/90 space-y-1.5">
+                <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-400">
+                  <span className="font-bold uppercase tracking-wider">失敗原因診斷 (Failure Diagnostics)</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const debugPayload = {
+                        anime: displayTitleRef.current || rawTitle,
+                        episode,
+                        activeSource,
+                        resolvedSource,
+                        errorMessage,
+                        ...errorDetails
+                      };
+                      navigator.clipboard?.writeText(JSON.stringify(debugPayload, null, 2)).then(() => {
+                        setCopiedDebug(true);
+                        setTimeout(() => setCopiedDebug(false), 2000);
+                      }).catch(() => {});
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 transition-colors cursor-pointer"
+                  >
+                    {copiedDebug ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    <span>{copiedDebug ? '已複製' : '複製除錯資訊'}</span>
+                  </button>
+                </div>
+
+                {errorDetails.playbackError && (
+                  <div className="flex items-center justify-between gap-2 text-xs bg-red-950/40 border border-red-900/50 rounded-lg px-2.5 py-1.5">
+                    <span className="font-semibold text-red-300 shrink-0">播放器錯誤</span>
+                    <span className="text-zinc-300 font-mono text-[11px] truncate">{errorDetails.playbackError}</span>
+                  </div>
+                )}
+
+                {errorDetails.attempts?.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto space-y-1 pr-0.5">
+                    {errorDetails.attempts.map((a, idx) => {
+                      const badgeStyle =
+                        a.reasonCode === 'CLOUDFLARE_403' || a.statusCode === 403 || a.reasonCode === 'IP_BLOCKED_1018'
+                          ? 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                          : a.reasonCode === 'GEO_BLOCKED' || a.reasonCode === 'VIP_REQUIRED' || a.reasonCode === 'LOGIN_REQUIRED_18'
+                          ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                          : a.reasonCode === 'TIMEOUT'
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                          : 'bg-zinc-800 text-zinc-400 border-zinc-700';
+                      const badgeLabel =
+                        a.reasonCode === 'IP_BLOCKED_1018'
+                          ? 'IP 冷卻保護'
+                          : a.reasonCode === 'LOGIN_REQUIRED_18'
+                          ? '18+ 需登入'
+                          : a.reasonCode === 'CLOUDFLARE_403'
+                          ? '403 Cloudflare'
+                          : a.reasonCode === 'GEO_BLOCKED'
+                          ? '地區限制'
+                          : a.reasonCode === 'VIP_REQUIRED'
+                          ? '需登入/VIP'
+                          : a.reasonCode === 'TIMEOUT'
+                          ? '連線逾時'
+                          : a.reasonCode === 'NOT_FOUND' || a.reasonCode === 'EPISODE_NOT_FOUND'
+                          ? '查無片源'
+                          : a.statusCode
+                          ? `HTTP ${a.statusCode}`
+                          : '失敗';
+                      return (
+                        <div key={`${a.source}-${idx}`} className="flex items-start justify-between gap-2 text-[11px] bg-zinc-950/70 border border-zinc-800/80 rounded-lg px-2.5 py-1.5">
+                          <div className="min-w-0 flex-1">
+                            <span className="font-bold text-zinc-200 mr-1.5">{a.name || a.source}</span>
+                            <span className="text-zinc-400 break-words">{a.reason}</span>
+                          </div>
+                          <span className={`shrink-0 text-[10px] font-mono px-1.5 py-0.5 rounded border ${badgeStyle}`}>
+                            {badgeLabel}
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {errorDetails.externalSearchUrl && (
+                  <div className="pt-1 flex justify-end">
+                    <a
+                      href={errorDetails.externalSearchUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-cyan-400 hover:text-cyan-300 underline underline-offset-2"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      <span>在原站瀏覽器開啟搜尋</span>
+                    </a>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Quick Line / Source Switcher Pills */}
           {!isUnreleased && (
@@ -2822,9 +2945,10 @@ export default function VideoPlayer({
                   { id: '5dm', name: '5dm.dev (五彈幕 / 繁簡中)' },
                   { id: 'bahamut', name: '巴哈姆特動畫瘋 (繁中)' },
                   { id: 'hianime', name: 'HiAnime (國際多語)' },
-                  { id: 'allanime', name: 'AllAnime (ani-cli 引擎)' },
+                  { id: 'allanime', name: 'Miruro (ani-cli 引擎)' },
                   { id: 'gogoanime', name: 'Gogoanime (HD 雙語 / 極速)' },
                   { id: 'framextv', name: 'FramexTV (HD 多伺服器)' },
+                  { id: 'webembed', name: '備用網頁內嵌播放器 (Web Embed)' },
                   ...(hasYouTubeSeries ? [{ id: 'youtube', name: 'YouTube (正版系列影集)' }] : [])
                 ].filter(s => (s.id !== 'youtube' || hasYouTubeSeries) && s.id !== activeSource).map(s => (
                   <button
@@ -2832,6 +2956,8 @@ export default function VideoPlayer({
                     type="button"
                     onClick={() => {
                       setErrorMessage('');
+      setErrorDetails(null);
+      setCopiedDebug(false);
                       setActiveSource(s.id);
                     }}
                     className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-500/15 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 transition-all cursor-pointer shadow-sm motion-safe:active:scale-[0.97]"
@@ -2845,6 +2971,22 @@ export default function VideoPlayer({
           )}
 
           <div className="flex flex-wrap items-center justify-center gap-3">
+            {/* Backup Web Embed Player button */}
+            {!isUnreleased && activeSource !== 'webembed' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setErrorMessage('');
+                  setErrorDetails(null);
+                  setActiveSource('webembed');
+                }}
+                className="flex items-center gap-2 bg-cyan-600 hover:bg-cyan-500 text-white font-bold px-4 py-2.5 rounded-xl text-xs transition-all shadow-lg shadow-cyan-600/25 cursor-pointer"
+              >
+                <Globe className="w-4 h-4" />
+                <span>使用備用網頁播放器 (Web Embed)</span>
+              </button>
+            )}
+
             {/* If trailer is available, prominent button to watch trailer */}
             {hasTrailer && (
               <button
@@ -3570,10 +3712,10 @@ export default function VideoPlayer({
                 >
                   <Radio className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden xs:inline">
-                    {activeSource === 'anime1' ? 'Anime1' : activeSource === '5dm' ? '5dm.dev' : activeSource === 'bahamut' ? '動畫瘋' : activeSource === 'allanime' ? 'AllAnime' : activeSource === 'gogoanime' ? 'GogoAnime' : activeSource === 'framextv' ? 'FramexTV' : activeSource === 'hianime' ? 'HiAnime' : activeSource === 'youtube' ? 'YouTube' : '自動線路'}
+                    {activeSource === 'anime1' ? 'Anime1' : activeSource === '5dm' ? '5dm.dev' : activeSource === 'bahamut' ? '動畫瘋' : activeSource === 'allanime' ? 'Miruro' : activeSource === 'gogoanime' ? 'GogoAnime' : activeSource === 'framextv' ? 'FramexTV' : activeSource === 'webembed' ? '網頁備用' : activeSource === 'hianime' ? 'HiAnime' : activeSource === 'youtube' ? 'YouTube' : '自動線路'}
                   </span>
                   <span className="xs:hidden">
-                    {activeSource === 'anime1' ? 'A1' : activeSource === '5dm' ? '5dm' : activeSource === 'bahamut' ? '巴哈' : activeSource === 'allanime' ? 'AA' : activeSource === 'gogoanime' ? 'Gogo' : activeSource === 'framextv' ? 'FX' : activeSource === 'hianime' ? 'HA' : activeSource === 'youtube' ? 'YT' : '線路'}
+                    {activeSource === 'anime1' ? 'A1' : activeSource === '5dm' ? '5dm' : activeSource === 'bahamut' ? '巴哈' : activeSource === 'allanime' ? 'MR' : activeSource === 'gogoanime' ? 'Gogo' : activeSource === 'framextv' ? 'FX' : activeSource === 'webembed' ? '網頁' : activeSource === 'hianime' ? 'HA' : activeSource === 'youtube' ? 'YT' : '線路'}
                   </span>
                 </button>
 
@@ -3593,9 +3735,10 @@ export default function VideoPlayer({
                           { id: '5dm', label: '5dm.dev (五彈幕 / 繁簡中)', badge: '繁中' },
                           { id: 'bahamut', label: '巴哈姆特動畫瘋 (台灣 HLS)', badge: '動畫瘋' },
                           { id: 'hianime', label: 'HiAnime (HD HLS)', badge: '國際' },
-                          { id: 'allanime', label: 'AllAnime (ani-cli 引擎)', badge: 'ani-cli' },
+                          { id: 'allanime', label: 'Miruro (ani-cli 引擎)', badge: 'ani-cli' },
                           { id: 'gogoanime', label: 'Gogoanime (HD 雙語 / HLS & Embed)', badge: '極速' },
                           { id: 'framextv', label: 'FramexTV (HD HLS)', badge: '備用' },
+                          { id: 'webembed', label: '備用網頁內嵌播放器 (Web Embed)', badge: '網頁' },
                           ...(hasYouTubeSeries ? [{ id: 'youtube', label: 'YouTube (正版系列影集 / 雙語)', badge: 'YouTube' }] : [])
                         ]
                     ).filter(src => src.id !== 'youtube' || hasYouTubeSeries)).map((src) => (

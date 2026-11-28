@@ -18,27 +18,16 @@ RUN npm run build
 # Stage 2: Production Container
 FROM node:24-alpine AS runner
 
-# Install media extraction dependencies: ffmpeg, aria2c, mpv, git, openssl, yt-dlp, ani-cli, python3, and certificates
+# Install optional batch-download dependencies only (streaming runs natively in Node.js)
 RUN apk add --no-cache \
     ffmpeg \
     aria2 \
-    mpv \
-    git \
-    openssl \
     python3 \
-    py3-pip \
     curl \
     ca-certificates \
-    tzdata \
-    bash \
-    grep \
-    sed \
-    gawk \
-    fzf && \
+    tzdata && \
     curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && \
-    chmod a+rx /usr/local/bin/yt-dlp && \
-    curl -L https://raw.githubusercontent.com/pystardust/ani-cli/master/ani-cli -o /usr/local/bin/ani-cli && \
-    chmod a+rx /usr/local/bin/ani-cli
+    chmod a+rx /usr/local/bin/yt-dlp
 
 WORKDIR /app
 

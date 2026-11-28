@@ -24,8 +24,9 @@ self.addEventListener('fetch', (event) => {
   const request = event.request;
   const url = request.url;
 
-  // Only intercept GET requests
+  // Only intercept GET requests on http(s) schemes (ignore chrome-extension://, data:, etc.)
   if (request.method !== 'GET') return;
+  if (!url.startsWith('http://') && !url.startsWith('https://')) return;
 
   const isImageRequest = 
     request.destination === 'image' ||

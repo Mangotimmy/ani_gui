@@ -9,6 +9,7 @@ import { resolveAllAnimeStream } from './sources/allanime.js';
 import { resolveFramexStream } from './sources/framextv.js';
 import { resolveGogoanimeStream } from './sources/gogoanime.js';
 import { resolveYouTubeStream, checkYouTubeSeriesAvailability } from './sources/youtube.js';
+import { resolveWebEmbedStream } from './sources/webEmbed.js';
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const DEOBFUSCATE_KEY = Buffer.from('otaku-embed-v1', 'utf-8');
@@ -17,6 +18,22 @@ const DEOBFUSCATE_KEY = Buffer.from('otaku-embed-v1', 'utf-8');
 const searchCache = new BoundedCache(200, 30 * 60 * 1000); // 30m TTL
 const searchMissCache = new BoundedCache(200, 2 * 60 * 1000); // 2m negative TTL
 const episodesCache = new BoundedCache(200, 60 * 60 * 1000); // 1h TTL
+// 10-minute circuit breaker for sources blocked by Cloudflare/WAF 403 so Auto Failover never wastes time
+const blockedSourceBreaker = new BoundedCache(20, 10 * 60 * 1000);
+// 24-hour hard circuit breaker for IP-level bans (e.g., Bahamut code=1018)
+const ipBlockedBreaker = new BoundedCache(20, 24 * 60 * 60 * 1000);
+
+const SOURCE_LABELS = {
+  anime1: 'Anime1',
+  '5dm': '5dm.dev',
+  bahamut: '巴哈姆特動畫瘋',
+  hianime: 'HiAnime',
+  allanime: 'Miruro (ani-cli)',
+  gogoanime: 'Gogoanime',
+  framextv: 'FramexTV',
+  webembed: '備用網頁播放器',
+  youtube: 'YouTube'
+};
 
 async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
   return fetch(url, {
@@ -286,9 +303,9 @@ async function extractStream(embedUrl) {
 export function getAutoFailoverOrder(lang = 'zh-TW') {
   const isZh = String(lang || '').toLowerCase().startsWith('zh');
   if (isZh) {
-    return ['anime1', '5dm', 'bahamut', 'hianime', 'allanime', 'gogoanime', 'framextv', 'youtube'];
+    return ['anime1', '5dm', 'bahamut', 'allanime', 'hianime', 'gogoanime', 'framextv', 'youtube'];
   }
-  return ['hianime', 'allanime', 'gogoanime', 'framextv', 'anime1', '5dm', 'bahamut', 'youtube'];
+  return ['allanime', 'hianime', 'gogoanime', 'framextv', 'anime1', '5dm', 'bahamut', 'youtube'];
 }
 
 export function buildSourceList(activeId = 'auto', { hasYouTube = false } = {}) {
@@ -298,9 +315,10 @@ export function buildSourceList(activeId = 'auto', { hasYouTube = false } = {}) 
     { id: '5dm', name: '5dm.dev (五彈幕 / 繁簡中多線路)', badge: '繁中', active: activeId === '5dm' },
     { id: 'bahamut', name: '巴哈姆特動畫瘋 (台灣正版 HLS / 繁中)', badge: '動畫瘋', active: activeId === 'bahamut' },
     { id: 'hianime', name: 'HiAnime / Zoko (多畫質 HLS / 多國字幕)', badge: '國際', active: activeId === 'hianime' },
-    { id: 'allanime', name: 'AllAnime (ani-cli 原生引擎 / SUB & DUB)', badge: 'ani-cli', active: activeId === 'allanime' },
+    { id: 'allanime', name: 'Miruro (ani-cli 原生引擎 / SUB & DUB)', badge: 'ani-cli', active: activeId === 'allanime' },
     { id: 'gogoanime', name: 'Gogoanime (HD 雙語 / Vidmoly & MegaPlay)', badge: '極速', active: activeId === 'gogoanime' },
-    { id: 'framextv', name: 'FramexTV (HD 多伺服器 / VidLink)', badge: '備用', active: activeId === 'framextv' }
+    { id: 'framextv', name: 'FramexTV (HD 多伺服器 / VidLink)', badge: '備用', active: activeId === 'framextv' },
+    { id: 'webembed', name: '備用網頁內嵌播放器 (Web Embed)', badge: '網頁', active: activeId === 'webembed' }
   ];
 
   if (hasYouTube) {
@@ -433,7 +451,10 @@ export async function resolveStream({
   synonyms = [],
   trailer = null,
   lang = 'zh-TW',
-  bahamutCookie = ''
+  bahamutCookie = '',
+  enabledSources = null,
+  enableWebEmbedFallback = true,
+  customEmbedTemplate = ''
 }) {
   const queryCandidates = [
     ...(Array.isArray(candidates) ? candidates : (typeof candidates === 'string' ? candidates.split(/\|\||\||,/) : [])),
@@ -453,13 +474,18 @@ export async function resolveStream({
     };
   }
 
-  // Probe YouTube series availability for building source list (fast cache-backed check)
+  // Never block stream resolution on uncached YouTube probing (which can take 7-30s).
+  // Cap the probe to 350ms so cached hits still show the YouTube badge instantly while cold probes run in background.
   let hasYouTube = false;
   if (source === 'youtube') {
     hasYouTube = true;
   } else {
     try {
-      hasYouTube = await checkYouTubeSeriesAvailability(queryCandidates, episode);
+      const ytProbe = checkYouTubeSeriesAvailability(queryCandidates, episode).catch(() => false);
+      hasYouTube = await Promise.race([
+        ytProbe,
+        new Promise((resolve) => setTimeout(() => resolve(false), 350))
+      ]);
     } catch {}
   }
 
@@ -478,7 +504,7 @@ export async function resolveStream({
         return res?.success ? { ...res, activeSource: 'bahamut', availableSources: buildSourceList('bahamut', { hasYouTube }) } : res;
       }
       case 'allanime': {
-        const res = await resolveAllAnimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode });
+        const res = await resolveAllAnimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, anilistId });
         return res?.success ? { ...res, activeSource: 'allanime', availableSources: buildSourceList('allanime', { hasYouTube }) } : res;
       }
       case 'gogoanime': {
@@ -492,6 +518,10 @@ export async function resolveStream({
       case 'hianime': {
         return await resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube });
       }
+      case 'webembed': {
+        const res = await resolveWebEmbedStream({ title: animeTitle, episode, mode, anilistId, customEmbedTemplate });
+        return res?.success ? { ...res, activeSource: 'webembed', availableSources: buildSourceList('webembed', { hasYouTube }) } : res;
+      }
       case 'youtube': {
         if (!hasYouTube) return { success: false, error: 'YouTube 無此系列影集' };
         const res = await resolveYouTubeStream({ title: animeTitle, candidates: queryCandidates, episode, anilistId });
@@ -504,50 +534,176 @@ export async function resolveStream({
 
   // Explicit single-source selection
   if (source && source !== 'auto') {
+    const ipTripped = ipBlockedBreaker.get(source);
+    if (ipTripped) {
+      return {
+        success: false,
+        activeSource: source,
+        availableSources: buildSourceList(source, { hasYouTube }),
+        error: ipTripped.reason,
+        reasonCode: ipTripped.reasonCode || 'IP_BLOCKED_1018',
+        attemptErrors: [{ source, name: SOURCE_LABELS[source] || source, reasonCode: ipTripped.reasonCode || 'IP_BLOCKED_1018', reason: ipTripped.reason, skipped: true }],
+        suggestedFallback: 'auto'
+      };
+    }
     try {
       const res = await trySource(source);
       if (res?.success) return res;
+      if (res?.ipBlocked || res?.reasonCode === 'IP_BLOCKED_1018') {
+        ipBlockedBreaker.set(source, {
+          reasonCode: 'IP_BLOCKED_1018',
+          reason: res.error || `${SOURCE_LABELS[source] || source} IP 冷卻中（已暫停請求 24 小時）`
+        });
+      }
+      if (res?.blocked || res?.reasonCode === 'CLOUDFLARE_403' || res?.statusCode === 403) {
+        blockedSourceBreaker.set(source, {
+          statusCode: res.statusCode || 403,
+          reasonCode: res.reasonCode || 'CLOUDFLARE_403',
+          reason: res.error || `${SOURCE_LABELS[source] || source} 回傳 HTTP 403`
+        });
+      }
+      const errMsg = res?.error || `${SOURCE_LABELS[source] || source} 找不到《${animeTitle}》第 ${episode} 集。`;
       return {
         success: false,
         activeSource: source,
         availableSources: buildSourceList(source, { hasYouTube: source === 'youtube' ? false : hasYouTube }),
-        error: res?.error || `${source} 找不到《${animeTitle}》第 ${episode} 集。`,
+        error: errMsg,
+        statusCode: res?.statusCode || null,
+        reasonCode: res?.reasonCode || null,
+        externalSearchUrl: res?.externalSearchUrl || null,
+        attemptErrors: [{
+          source,
+          name: SOURCE_LABELS[source] || source,
+          statusCode: res?.statusCode || null,
+          reasonCode: res?.reasonCode || 'FAILED',
+          reason: errMsg,
+          externalSearchUrl: res?.externalSearchUrl || null
+        }],
         geoBlocked: Boolean(res?.geoBlocked),
         requiresVipCookie: Boolean(res?.requiresVipCookie),
         suggestedFallback: 'auto'
       };
     } catch (err) {
+      const errMsg = err.message || `${SOURCE_LABELS[source] || source} 解析失敗。`;
       return {
         success: false,
         activeSource: source,
         availableSources: buildSourceList(source, { hasYouTube }),
-        error: err.message || `${source} 解析失敗。`,
+        error: errMsg,
+        statusCode: err.statusCode || null,
+        reasonCode: err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION'),
+        attemptErrors: [{
+          source,
+          name: SOURCE_LABELS[source] || source,
+          statusCode: err.statusCode || null,
+          reasonCode: err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION'),
+          reason: errMsg
+        }],
         suggestedFallback: 'auto'
       };
     }
   }
 
   // Language-aware Auto Failover chain
+  const defaultEnabled = {
+    anime1: true,
+    '5dm': true,
+    bahamut: false, // OFF by default to protect user IP from code=1018
+    hianime: true,
+    allanime: true,
+    gogoanime: true,
+    framextv: true,
+    webembed: true
+  };
+  const activeFlags = enabledSources && typeof enabledSources === 'object'
+    ? { ...defaultEnabled, ...enabledSources }
+    : defaultEnabled;
+
   const order = getAutoFailoverOrder(lang);
+  if (enableWebEmbedFallback && activeFlags.webembed !== false) {
+    order.push('webembed');
+  }
+  const attemptErrors = [];
   let lastError = null;
   for (const srcId of order) {
     if (srcId === 'youtube' && !hasYouTube) continue;
+    if (activeFlags[srcId] === false) continue;
+
+    // 24h hard circuit breaker for IP-blocked sources (e.g. Bahamut code=1018)
+    const ipTripped = ipBlockedBreaker.get(srcId);
+    if (ipTripped) {
+      attemptErrors.push({
+        source: srcId,
+        name: SOURCE_LABELS[srcId] || srcId,
+        reasonCode: ipTripped.reasonCode || 'IP_BLOCKED_1018',
+        reason: `${ipTripped.reason}（已暫停 24 小時）`,
+        skipped: true
+      });
+      continue;
+    }
+
+    // Fast-skip sources recently tripped by Cloudflare 403 in Auto mode
+    const tripped = blockedSourceBreaker.get(srcId);
+    if (tripped) {
+      attemptErrors.push({
+        source: srcId,
+        name: SOURCE_LABELS[srcId] || srcId,
+        statusCode: tripped.statusCode || 403,
+        reasonCode: tripped.reasonCode || 'CLOUDFLARE_403',
+        reason: `${tripped.reason}（自動線路已暫時略過）`,
+        skipped: true
+      });
+      continue;
+    }
+
     try {
       const res = await trySource(srcId);
       if (res?.success) {
         console.log(`[StreamResolver] Auto-failover resolved via "${srcId}" for "${animeTitle}" Ep ${episode}`);
         return res;
       }
-      if (res?.error) lastError = res.error;
+      if (res?.ipBlocked || res?.reasonCode === 'IP_BLOCKED_1018') {
+        ipBlockedBreaker.set(srcId, {
+          reasonCode: 'IP_BLOCKED_1018',
+          reason: res.error || `${SOURCE_LABELS[srcId] || srcId} IP 冷卻中`
+        });
+      }
+      if (res?.blocked || res?.reasonCode === 'CLOUDFLARE_403' || res?.statusCode === 403) {
+        blockedSourceBreaker.set(srcId, {
+          statusCode: res.statusCode || 403,
+          reasonCode: res.reasonCode || 'CLOUDFLARE_403',
+          reason: res.error || `${SOURCE_LABELS[srcId] || srcId} 回傳 HTTP 403`
+        });
+      }
+      const errMsg = res?.error || `${SOURCE_LABELS[srcId] || srcId} 查無此集數`;
+      lastError = errMsg;
+      attemptErrors.push({
+        source: srcId,
+        name: SOURCE_LABELS[srcId] || srcId,
+        statusCode: res?.statusCode || null,
+        reasonCode: res?.reasonCode || 'FAILED',
+        reason: errMsg,
+        externalSearchUrl: res?.externalSearchUrl || null
+      });
     } catch (err) {
-      lastError = err.message;
+      const errMsg = err.message || '連線異常';
+      lastError = errMsg;
+      attemptErrors.push({
+        source: srcId,
+        name: SOURCE_LABELS[srcId] || srcId,
+        statusCode: err.statusCode || null,
+        reasonCode: err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION'),
+        reason: errMsg
+      });
       console.warn(`[StreamResolver] Source "${srcId}" failed: ${err.message}. Trying next...`);
     }
   }
 
   return {
     success: false,
-    error: lastError || `無法取得《${animeTitle}》第 ${episode} 集的串流資源。`,
+    error: `所有自動線路皆無法取得《${animeTitle}》第 ${episode} 集（已嘗試 ${attemptErrors.length} 個來源）。`,
+    lastError,
+    attemptErrors,
     animeTitle,
     episode,
     mode,

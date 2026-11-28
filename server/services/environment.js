@@ -5,12 +5,10 @@ import fs from 'fs';
 import { spawn, execSync } from 'child_process';
 
 const TOOLS = [
-  { name: 'yt-dlp', scoopSubdir: 'yt-dlp', versionArg: '--version', critical: false },
-  { name: 'ffmpeg', scoopSubdir: 'ffmpeg', versionArg: '-version', critical: false },
-  { name: 'mpv', scoopSubdir: 'mpv', versionArg: '--version', critical: false },
-  { name: 'aria2c', scoopSubdir: 'aria2', versionArg: '--version', critical: false },
-  { name: 'ani-cli', scoopSubdir: 'ani-cli', versionArg: '--version', critical: false },
-  { name: 'git', scoopSubdir: 'git', versionArg: '--version', critical: false }
+  { name: 'yt-dlp', scoopSubdir: 'yt-dlp', versionArg: '--version', critical: false, purpose: '批次下載引擎（選配）', desktopOnly: false },
+  { name: 'ffmpeg', scoopSubdir: 'ffmpeg', versionArg: '-version', critical: false, purpose: '影片封裝與轉檔（選配）', desktopOnly: false },
+  { name: 'aria2c', scoopSubdir: 'aria2', versionArg: '--version', critical: false, purpose: '多線程加速下載（選配）', desktopOnly: false },
+  { name: 'mpv', scoopSubdir: 'mpv', versionArg: '--version', critical: false, purpose: '外部桌面硬解播放器（僅桌面版選配）', desktopOnly: true }
 ];
 
 export const isContainerEnvironment = () => {
@@ -120,6 +118,9 @@ export function getEnvironmentStatus() {
   let criticalMissingCount = 0;
 
   for (const tool of TOOLS) {
+    // Container / headless server environments never run GUI mpv
+    if (isContainer && tool.desktopOnly) continue;
+
     const binPath = findBinary(tool.name, tool.scoopSubdir);
     let exists = fs.existsSync(binPath);
     let version = null;
@@ -134,13 +135,15 @@ export function getEnvironmentStatus() {
       }
     }
 
-    const isCritical = (isContainer && tool.name === 'mpv') ? false : tool.critical;
+    const isCritical = false;
 
     results[tool.name] = {
       name: tool.name,
       installed: exists,
       path: exists ? binPath : null,
-      version: version || (exists ? 'Installed' : 'Missing'),
+      version: version || (exists ? 'Installed' : '未安裝（選配）'),
+      purpose: tool.purpose || '',
+      desktopOnly: Boolean(tool.desktopOnly),
       critical: isCritical
     };
 
@@ -166,74 +169,16 @@ export function getEnvironmentStatus() {
 }
 
 /**
- * Custom PowerShell wrapper for ani-cli so it never fails due to missing or non-standard Git Bash
- */
-export function ensureAniCliCustomWrapper() {
-  const home = os.homedir();
-  const scoopShims = path.join(home, 'scoop', 'shims');
-  const aniCliApp = path.join(home, 'scoop', 'apps', 'ani-cli', 'current', 'ani-cli');
-
-  if (!fs.existsSync(scoopShims)) return;
-
-  // Locate bash.exe
-  const bashCandidates = [
-    findBinary('bash', 'git'),
-    path.join(home, 'scoop', 'apps', 'git', 'current', 'bin', 'bash.exe'),
-    path.join(home, 'scoop', 'apps', 'git', 'current', 'usr', 'bin', 'bash.exe'),
-    'C:\\Program Files\\Git\\bin\\bash.exe',
-    'C:\\Program Files (x86)\\Git\\bin\\bash.exe'
-  ];
-
-  let bashPath = bashCandidates.find(p => p && fs.existsSync(p)) || 'bash.exe';
-
-  // 1. Customized ani-cli.cmd wrapper
-  const cmdWrapperPath = path.join(scoopShims, 'ani-cli-pwsh.cmd');
-  const cmdContent = `@echo off
-rem Custom AniFlix PowerShell-friendly wrapper for ani-cli
-setlocal enabledelayedexpansion
-set "ARGS=%*"
-if exist "${bashPath}" (
-  "${bashPath}" -l -c "$(cygpath -u '${aniCliApp.replace(/\\/g, '/')}') !ARGS!"
-) else (
-  bash -l -c "$(cygpath -u '${aniCliApp.replace(/\\/g, '/')}') !ARGS!"
-)
-`;
-  try {
-    fs.writeFileSync(cmdWrapperPath, cmdContent, 'utf-8');
-  } catch {}
-
-  // 2. Customized ani-cli.ps1 wrapper for pure PowerShell sessions
-  const ps1WrapperPath = path.join(scoopShims, 'ani-cli.ps1');
-  const ps1Content = `# Custom AniFlix PowerShell wrapper for ani-cli
-$bash = "${bashPath.replace(/\\/g, '\\\\')}"
-if (!(Test-Path $bash)) {
-  $bash = (Get-Command bash -ErrorAction SilentlyContinue).Source
-}
-$scriptPath = "${aniCliApp.replace(/\\/g, '/')}"
-if ($bash) {
-  & $bash -l -c "\$(cygpath -u '$scriptPath') $args"
-} else {
-  Write-Error "Git Bash is required to run ani-cli. Please install git via Scoop."
-}
-`;
-  try {
-    fs.writeFileSync(ps1WrapperPath, ps1Content, 'utf-8');
-  } catch {}
-}
-
-/**
- * 1-Click Install all missing tools via PowerShell & Scoop
+ * 1-Click Install optional download / external-player tools via PowerShell & Scoop (or Linux/Docker)
  */
 export function installAllPlugins(onProgress) {
   return new Promise((resolve, reject) => {
     if (process.platform !== 'win32' || isContainerEnvironment()) {
-      onProgress('📦 偵測到 Linux / Docker 容器環境，正在檢查並安裝核心組件 (ani-cli, yt-dlp)...\n');
+      onProgress('📦 偵測到 Linux / Docker 容器環境，正在檢查並安裝選配下載組件 (yt-dlp)...\n');
       const installCmd = [
         'curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || true',
-        'curl -sL https://raw.githubusercontent.com/pystardust/ani-cli/master/ani-cli -o /usr/local/bin/ani-cli && chmod a+rx /usr/local/bin/ani-cli || true',
         'echo ">>> Checking installed tools:"',
-        'which yt-dlp ffmpeg mpv aria2c ani-cli git 2>&1 || true',
-        'ani-cli --version 2>&1 || true',
+        'which yt-dlp ffmpeg aria2c 2>&1 || true',
         'yt-dlp --version 2>&1 || true'
       ].join(' && ');
       const proc = spawn('sh', ['-c', installCmd]);
@@ -280,8 +225,8 @@ $env:PATH = "${path.join(home, 'scoop', 'shims').replace(/\\/g, '\\\\')};" + $en
 Write-Host ">>> Ensuring Scoop buckets are configured..."
 scoop bucket add extras 2>$null
 
-# 4. Install essential video and streaming tools
-$toolsToInstall = @("yt-dlp", "ffmpeg", "mpv", "aria2", "git", "ani-cli")
+# 4. Install optional batch download & desktop player tools
+$toolsToInstall = @("yt-dlp", "ffmpeg", "aria2", "mpv")
 foreach ($t in $toolsToInstall) {
   Write-Host ">>> Installing $t via Scoop..."
   scoop install $t
@@ -303,7 +248,6 @@ Write-Host ">>> Setup completed successfully!"
     });
 
     ps.on('close', (code) => {
-      ensureAniCliCustomWrapper();
       if (code === 0) {
         onProgress('\n🎉 All video plugins have been installed and configured!\n');
         resolve({ success: true, code });
@@ -326,11 +270,9 @@ Write-Host ">>> Setup completed successfully!"
 export function updateAllPlugins(onProgress) {
   return new Promise((resolve, reject) => {
     if (process.platform !== 'win32' || isContainerEnvironment()) {
-      onProgress('🔄 正在更新 Docker / Linux 容器內的串流組件 (yt-dlp, ani-cli)...\n');
+      onProgress('🔄 正在更新 Docker / Linux 容器內的下載組件 (yt-dlp)...\n');
       const updateCmd = [
         'curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || true',
-        'curl -sL https://raw.githubusercontent.com/pystardust/ani-cli/master/ani-cli -o /usr/local/bin/ani-cli && chmod a+rx /usr/local/bin/ani-cli || true',
-        'ani-cli --version 2>&1 || true',
         'yt-dlp --version 2>&1 || true'
       ].join(' && ');
       const proc = spawn('sh', ['-c', updateCmd]);
@@ -394,7 +336,6 @@ Write-Host ">>> All installed plugins updated!"
     ps.stderr.on('data', (data) => onProgress(data.toString()));
 
     ps.on('close', (code) => {
-      ensureAniCliCustomWrapper();
       onProgress(`\n✅ Plugin update finished (exit code ${code}).\n`);
       resolve({ success: code === 0 });
     });
@@ -425,7 +366,7 @@ if (Test-Path $scoopShim) {
 
 $hasScoop = (Get-Command scoop -ErrorAction SilentlyContinue) -ne $null -or (Test-Path "${path.join(home, 'scoop', 'shims', 'scoop.ps1').replace(/\\/g, '\\\\')}")
 if ($hasScoop) {
-  $tools = @("ani-cli", "aria2", "mpv", "ffmpeg", "yt-dlp")
+  $tools = @("aria2", "mpv", "ffmpeg", "yt-dlp")
   foreach ($t in $tools) {
     Write-Host ">>> Checking $t in Scoop..."
     scoop uninstall $t 2>&1
