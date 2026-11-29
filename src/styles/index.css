@@ -358,3 +358,25 @@ html.theme-light .video-player-container *,
 html.theme-light .cinema-dark * {
   color: revert;
 }
+
+/* ─── Background animation pause (pauseAnimationsInBackground setting) ───────
+   App.jsx toggles `body.aniflix-pause-animations` while the window is hidden or the
+   Electron shell reports it is not visible. Pausing (instead of removing) keeps the
+   current animation frame, so resuming is seamless and costs no layout work. */
+body.aniflix-pause-animations *,
+body.aniflix-pause-animations *::before,
+body.aniflix-pause-animations *::after {
+  animation-play-state: paused !important;
+}
+
+body.aniflix-pause-animations .animate-marquee {
+  animation-play-state: paused !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.aniflix-pause-animations *,
+  body.aniflix-pause-animations *::before,
+  body.aniflix-pause-animations *::after {
+    animation-play-state: paused !important;
+  }
+}

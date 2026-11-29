@@ -2,6 +2,7 @@
 // Scrapes HiAnime/ZokoAnime streaming endpoints directly without CLI/Bash overhead
 import './dnsFallback.js';
 import { BoundedCache } from './cache.js';
+import { normalizeSubtitleTracks, buildProxiedSubtitleTracks, buildAiTranslatedSubtitleTracks } from './subtitleTracks.js';
 import { resolveAnime1Stream } from './sources/anime1.js';
 import { resolveFiveDmStream } from './sources/fivedm.js';
 import { resolveBahamutStream } from './sources/bahamut.js';
@@ -18,10 +19,46 @@ const DEOBFUSCATE_KEY = Buffer.from('otaku-embed-v1', 'utf-8');
 const searchCache = new BoundedCache(200, 30 * 60 * 1000); // 30m TTL
 const searchMissCache = new BoundedCache(200, 2 * 60 * 1000); // 2m negative TTL
 const episodesCache = new BoundedCache(200, 60 * 60 * 1000); // 1h TTL
-// 10-minute circuit breaker for sources blocked by Cloudflare/WAF 403 so Auto Failover never wastes time
-const blockedSourceBreaker = new BoundedCache(20, 10 * 60 * 1000);
+// Cloudflare/WAF blocked sources. The cooldown comes from the user setting
+// (circuitBreakerCooldownMinutes, 0 disables); a successful resolve clears the entry.
+const blockedSourceBreaker = new Map(); // sourceId -> { reason, reasonCode, statusCode, externalSearchUrl, expiresAt }
 // 24-hour hard circuit breaker for IP-level bans (e.g., Bahamut code=1018)
 const ipBlockedBreaker = new BoundedCache(20, 24 * 60 * 60 * 1000);
+
+const KNOWN_SOURCE_IDS = ['anime1', '5dm', 'bahamut', 'hianime', 'allanime', 'gogoanime', 'framextv', 'youtube', 'webembed'];
+
+// Runtime option defaults mirror shared/settings.defaults.cjs (section 8 & 9).
+const DEFAULT_RUNTIME_OPTIONS = {
+  primary5dmDomain: 'www.5dm.dev',
+  autoConvertSearchTradToSimp: true,
+  autoSourceFallback: true,
+  sourcePriorityOrder: null,
+  resolverTimeoutMs: 4500,
+  circuitBreakerCooldownMinutes: 10,
+  customUserAgent: '',
+  proxyMode: 'system',
+  customProxyUrl: '',
+  enableDohDns: true,
+  maxStreamRetryCount: 3,
+  shareSessionCookiesWithResolver: true
+};
+
+// Reasons worth retrying (transient timeout/network), never WAF blocks or 404s.
+const TRANSIENT_REASON_CODES = new Set([
+  'TIMEOUT',
+  'NETWORK_ERROR',
+  'FETCH_FAILED',
+  'EXCEPTION_NETWORK',
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'HTTP_429',
+  'HTTP_502',
+  'HTTP_503',
+  'HTTP_504'
+]);
 
 const SOURCE_LABELS = {
   anime1: 'Anime1',
@@ -43,6 +80,152 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 5000) {
 }
 
 const DEFAULT_REFERER = 'https://zokoanime.video/';
+
+// ---------------------------------------------------------------------------
+// Runtime options / circuit breaker / per-source timeout & retry helpers
+// ---------------------------------------------------------------------------
+
+function clampInteger(value, min, max, fallback) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(num)));
+}
+
+function pickRuntimeValue(optionBag, key, directValue) {
+  if (directValue !== undefined && directValue !== null) return directValue;
+  if (optionBag && optionBag[key] !== undefined && optionBag[key] !== null) return optionBag[key];
+  return DEFAULT_RUNTIME_OPTIONS[key];
+}
+
+/**
+ * Merge the new settings-driven resolver options.
+ * Accepts both a nested `options` object (from /api/stream) and legacy top-level keys.
+ */
+export function resolveResolverOptions(optionBag = {}, direct = {}) {
+  const bag = optionBag && typeof optionBag === 'object' ? optionBag : {};
+  const raw = {};
+  for (const key of Object.keys(DEFAULT_RUNTIME_OPTIONS)) {
+    raw[key] = pickRuntimeValue(bag, key, direct[key]);
+  }
+
+  const priorityOrder = Array.isArray(raw.sourcePriorityOrder)
+    ? raw.sourcePriorityOrder.map(id => String(id || '').trim()).filter(id => KNOWN_SOURCE_IDS.includes(id))
+    : [];
+
+  return {
+    primary5dmDomain: String(raw.primary5dmDomain || DEFAULT_RUNTIME_OPTIONS.primary5dmDomain),
+    autoConvertSearchTradToSimp: raw.autoConvertSearchTradToSimp !== false,
+    autoSourceFallback: raw.autoSourceFallback !== false,
+    sourcePriorityOrder: priorityOrder.length > 0 ? Array.from(new Set(priorityOrder)) : null,
+    resolverTimeoutMs: clampInteger(raw.resolverTimeoutMs, 500, 60000, DEFAULT_RUNTIME_OPTIONS.resolverTimeoutMs),
+    circuitBreakerCooldownMinutes: clampInteger(raw.circuitBreakerCooldownMinutes, 0, 1440, DEFAULT_RUNTIME_OPTIONS.circuitBreakerCooldownMinutes),
+    customUserAgent: String(raw.customUserAgent || '').trim(),
+    proxyMode: String(raw.proxyMode || DEFAULT_RUNTIME_OPTIONS.proxyMode),
+    customProxyUrl: String(raw.customProxyUrl || ''),
+    enableDohDns: raw.enableDohDns !== false,
+    maxStreamRetryCount: clampInteger(raw.maxStreamRetryCount, 0, 10, DEFAULT_RUNTIME_OPTIONS.maxStreamRetryCount),
+    shareSessionCookiesWithResolver: raw.shareSessionCookiesWithResolver !== false
+  };
+}
+
+function getBlockedSource(srcId) {
+  const entry = blockedSourceBreaker.get(srcId);
+  if (!entry) return null;
+  if (!Number.isFinite(entry.expiresAt) || Date.now() >= entry.expiresAt) {
+    blockedSourceBreaker.delete(srcId);
+    return null;
+  }
+  return entry;
+}
+
+function isBlockedSourceResult(res) {
+  if (!res) return false;
+  return Boolean(res.blocked) || res.reasonCode === 'CLOUDFLARE_403' || res.reasonCode === 'HTTP_403' || Number(res.statusCode) === 403;
+}
+
+function tripBlockedSource(srcId, res, cooldownMinutes) {
+  const minutes = Number(cooldownMinutes);
+  // 0 (or negative) disables the breaker entirely.
+  if (!Number.isFinite(minutes) || minutes <= 0) return;
+  blockedSourceBreaker.set(srcId, {
+    reason: res?.error || `${SOURCE_LABELS[srcId] || srcId} 回傳 HTTP ${res?.statusCode || 403}`,
+    reasonCode: res?.reasonCode || 'CLOUDFLARE_403',
+    statusCode: res?.statusCode || 403,
+    externalSearchUrl: res?.externalSearchUrl || null,
+    expiresAt: Date.now() + minutes * 60 * 1000
+  });
+}
+
+function clearBlockedSource(srcId) {
+  blockedSourceBreaker.delete(srcId);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Hard per-source wall clock cap. The raced source promise keeps running in the background but the
+ * resolver moves on (its own internal fetch timeouts eventually settle it).
+ */
+function withHardTimeout(promise, timeoutMs, label = 'source') {
+  const ms = Number(timeoutMs);
+  if (!Number.isFinite(ms) || ms <= 0) return promise;
+  let timer = null;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`${label} 解析超過 ${ms}ms 上限`);
+      err.name = 'TimeoutError';
+      err.reasonCode = 'TIMEOUT';
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function isTransientReason(reasonCode) {
+  return TRANSIENT_REASON_CODES.has(String(reasonCode || '').toUpperCase());
+}
+
+function isTransientResult(res) {
+  if (!res || res.success) return false;
+  return isTransientReason(res.reasonCode);
+}
+
+function isTransientError(err) {
+  if (!err) return false;
+  if (err.name === 'TimeoutError' || err.name === 'AbortError') return true;
+  if (err.reasonCode && isTransientReason(err.reasonCode)) return true;
+  return /fetch failed|network|socket hang up|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|timed? ?out/i.test(err.message || '');
+}
+
+/**
+ * Auto-failover ordering:
+ *  1. `sourcePriorityOrder` (user configured, known ids only),
+ *  2. remaining ids in the language-aware default order,
+ *  3. any other known id still enabled.
+ * Sources disabled in settings (or YouTube without a match) are removed.
+ */
+function buildAutoSourceOrder({ lang = 'zh-TW', sourcePriorityOrder = null, enabledFlags = {}, hasYouTube = false, enableWebEmbedFallback = true }) {
+  const order = [];
+  const push = (id) => {
+    if (id && KNOWN_SOURCE_IDS.includes(id) && !order.includes(id)) order.push(id);
+  };
+
+  if (Array.isArray(sourcePriorityOrder)) sourcePriorityOrder.forEach(push);
+  getAutoFailoverOrder(lang).forEach(push);
+  KNOWN_SOURCE_IDS.forEach(push);
+
+  return order.filter((id) => {
+    if (id === 'youtube' && !hasYouTube) return false;
+    if (id === 'webembed') return Boolean(enableWebEmbedFallback) && enabledFlags.webembed !== false;
+    return enabledFlags[id] !== false;
+  });
+}
 
 // 1. Search Anime with multi-candidate queries and strict similarity cutoff
 function normalizeForMatching(str) {
@@ -82,7 +265,7 @@ function calculateMatchScore(query, item) {
   return (2 * common) / (qTokens.size + tTokens.size);
 }
 
-async function searchSingleQuery(query, timeoutMs = 5000) {
+async function searchSingleQuery(query, timeoutMs = 5000, userAgent = USER_AGENT) {
   const cleanQuery = query.toLowerCase().trim();
   if (!cleanQuery) return null;
   if (searchCache.has(cleanQuery)) {
@@ -96,7 +279,7 @@ async function searchSingleQuery(query, timeoutMs = 5000) {
   let res;
   try {
     res = await fetchWithTimeout(url, {
-      headers: { 'User-Agent': USER_AGENT }
+      headers: { 'User-Agent': userAgent }
     }, timeoutMs);
   } catch (err) {
     // Do not poison negative cache on transient timeout, but allow caller to bail on deadline
@@ -149,7 +332,7 @@ async function searchSingleQuery(query, timeoutMs = 5000) {
   return null;
 }
 
-async function searchAnime(queryOrCandidates, { totalTimeoutMs = 9000 } = {}) {
+async function searchAnime(queryOrCandidates, { totalTimeoutMs = 9000, userAgent = USER_AGENT } = {}) {
   let queries = [];
   if (Array.isArray(queryOrCandidates)) {
     queries = queryOrCandidates;
@@ -168,7 +351,7 @@ async function searchAnime(queryOrCandidates, { totalTimeoutMs = 9000 } = {}) {
     if (remaining <= 0) break;
     let result = null;
     try {
-      result = await searchSingleQuery(q, Math.min(4500, remaining));
+      result = await searchSingleQuery(q, Math.min(4500, remaining), userAgent);
     } catch {
       // Upstream timed out: stop burning sequential candidate loops
       break;
@@ -180,7 +363,7 @@ async function searchAnime(queryOrCandidates, { totalTimeoutMs = 9000 } = {}) {
     const stripped = q.replace(/[:\-–—].*$/, '').trim();
     if (stripped && stripped.toLowerCase() !== q.toLowerCase() && Date.now() < deadline) {
       try {
-        const strippedRes = await searchSingleQuery(stripped, Math.min(4000, deadline - Date.now()));
+        const strippedRes = await searchSingleQuery(stripped, Math.min(4000, deadline - Date.now()), userAgent);
         if (strippedRes) return strippedRes;
       } catch {
         break;
@@ -190,7 +373,7 @@ async function searchAnime(queryOrCandidates, { totalTimeoutMs = 9000 } = {}) {
     const noSeason = q.replace(/(season\s*\d+|part\s*\d+|\d+(st|nd|rd|th)\s*season|第[一二三四五六七八九十\d]+[季期])/gi, '').trim();
     if (noSeason && noSeason.length > 2 && noSeason.toLowerCase() !== q.toLowerCase() && Date.now() < deadline) {
       try {
-        const noSeasonRes = await searchSingleQuery(noSeason, Math.min(4000, deadline - Date.now()));
+        const noSeasonRes = await searchSingleQuery(noSeason, Math.min(4000, deadline - Date.now()), userAgent);
         if (noSeasonRes) return noSeasonRes;
       } catch {
         break;
@@ -202,14 +385,14 @@ async function searchAnime(queryOrCandidates, { totalTimeoutMs = 9000 } = {}) {
 }
 
 // 2. Fetch Episodes List
-async function getEpisodeMap(animeId) {
+async function getEpisodeMap(animeId, userAgent = USER_AGENT) {
   if (episodesCache.has(animeId)) {
     return episodesCache.get(animeId);
   }
 
   const url = `https://hianime.at/api/theme/episode/list/${animeId}`;
   const res = await fetchWithTimeout(url, {
-    headers: { 'User-Agent': USER_AGENT }
+    headers: { 'User-Agent': userAgent }
   }, 5000);
 
   if (!res.ok) {
@@ -236,10 +419,10 @@ async function getEpisodeMap(animeId) {
 }
 
 // 3. Fetch Server Embed URL
-async function getServerEmbed(episodeId, mode = 'sub') {
+async function getServerEmbed(episodeId, mode = 'sub', userAgent = USER_AGENT) {
   const url = `https://hianime.at/api/theme/episode/servers?episodeId=${episodeId}`;
   const res = await fetchWithTimeout(url, {
-    headers: { 'User-Agent': USER_AGENT }
+    headers: { 'User-Agent': userAgent }
   }, 5000);
 
   if (!res.ok) {
@@ -270,10 +453,10 @@ async function getServerEmbed(episodeId, mode = 'sub') {
 }
 
 // 4. Deobfuscate Stream URL and Subtitles
-async function extractStream(embedUrl) {
+async function extractStream(embedUrl, userAgent = USER_AGENT) {
   const res = await fetchWithTimeout(embedUrl, {
     headers: {
-      'User-Agent': USER_AGENT,
+      'User-Agent': userAgent,
       'Referer': 'https://hianime.at/'
     }
   }, 8000);
@@ -333,18 +516,18 @@ export function buildSourceList(activeId = 'auto', { hasYouTube = false } = {}) 
   return sources;
 }
 
-async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube }) {
-  const anime = await searchAnime(queryCandidates);
+async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube, userAgent = USER_AGENT }) {
+  const anime = await searchAnime(queryCandidates, { userAgent });
   console.log(`[StreamResolver] Matched Anime: "${anime.title}" (ID: ${anime.id})`);
 
-  const epMap = await getEpisodeMap(anime.id);
+  const epMap = await getEpisodeMap(anime.id, userAgent);
   const epId = epMap.get(String(episode)) || epMap.values().next().value;
   if (!epId) {
     throw new Error(`Episode ${episode} not found in episode list`);
   }
 
-  const serverInfo = await getServerEmbed(epId, mode);
-  const streamConfig = await extractStream(serverInfo.embedUrl);
+  const serverInfo = await getServerEmbed(epId, mode, userAgent);
+  const streamConfig = await extractStream(serverInfo.embedUrl, userAgent);
   if (!streamConfig || !streamConfig.src) {
     throw new Error('Stream playlist URL missing in decrypted payload');
   }
@@ -355,6 +538,13 @@ async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode
   const isTradZh = (label) => /(繁|繁體|繁体|traditional|\b(cht|tc|tw|hk|zh-tw|zh-hk)\b)/i.test(label) && !/\bdutch\b/i.test(label);
   const isSimpZh = (label) => /(简|簡|简体|簡體|simplified|\b(chs|sc|cn|zh-cn|zh-sg)\b)/i.test(label) && !/traditional/i.test(label);
   const isAnyZh = (label) => isTradZh(label) || isSimpZh(label) || /chinese|中文|\bzh\b/i.test(label);
+  const labelOf = (sub) => `${sub.rawLang || ''} ${sub.label || ''} ${sub.lang || ''} ${sub.langCode || ''}`;
+
+  const headers = {
+    Referer: DEFAULT_REFERER,
+    'User-Agent': userAgent,
+    Origin: 'https://zokoanime.video'
+  };
 
   const rawSubtitles = (streamConfig.subtitles || []).map(s => {
     const origLang = s.label || s.lang || 'Subtitles';
@@ -373,44 +563,42 @@ async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode
     };
   });
 
-  const hasChineseSub = rawSubtitles.some(s => isAnyZh(s.rawLang || s.lang));
+  const normalizedSubtitles = normalizeSubtitleTracks({
+    tracks: rawSubtitles,
+    referer: DEFAULT_REFERER,
+    headers,
+    source: 'hianime'
+  });
 
-  const sortedSubtitles = [...rawSubtitles].sort((a, b) => {
-    const aTrad = isTradZh(a.rawLang || a.lang) ? 2 : (isSimpZh(a.rawLang || a.lang) ? 1 : 0);
-    const bTrad = isTradZh(b.rawLang || b.lang) ? 2 : (isSimpZh(b.rawLang || b.lang) ? 1 : 0);
+  const hasChineseSub = normalizedSubtitles.some(s => isAnyZh(labelOf(s)));
+
+  const sortedSubtitles = [...normalizedSubtitles].sort((a, b) => {
+    const aTrad = isTradZh(labelOf(a)) ? 2 : (isSimpZh(labelOf(a)) ? 1 : 0);
+    const bTrad = isTradZh(labelOf(b)) ? 2 : (isSimpZh(labelOf(b)) ? 1 : 0);
     return bTrad - aTrad;
   });
 
   if (hasChineseSub) {
-    const topZh = sortedSubtitles.find(s => isAnyZh(s.rawLang || s.lang));
+    const topZh = sortedSubtitles.find(s => isAnyZh(labelOf(s)));
     if (topZh) {
       sortedSubtitles.forEach(s => { s.default = false; });
       topZh.default = true;
     }
   } else {
-    const baseSub = rawSubtitles.find(s => s.default) || rawSubtitles[0];
+    const baseSub = sortedSubtitles.find(s => s.default) || sortedSubtitles[0];
     if (baseSub && baseSub.url) {
-      const zhTwSub = {
-        lang: '繁體中文 (TW/HK - AI繁中)',
-        url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}&to=zh-TW`,
-        default: true,
-        isAutoTranslated: true
-      };
-      const zhCnSub = {
-        lang: '简体中文 (CN - AI简中)',
-        url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}&to=zh-CN`,
-        default: false,
-        isAutoTranslated: true
-      };
-      sortedSubtitles.unshift(zhTwSub, zhCnSub);
+      sortedSubtitles.unshift(...buildAiTranslatedSubtitleTracks({
+        url: baseSub.url,
+        referer: DEFAULT_REFERER,
+        headers,
+        source: 'hianime'
+      }));
     }
   }
 
   const subtitles = sortedSubtitles;
-  const proxiedSubtitles = sortedSubtitles.map(s => ({
-    ...s,
-    url: s.isAutoTranslated ? s.url : `/api/proxy?url=${encodeURIComponent(s.url)}&referer=${encodeURIComponent(DEFAULT_REFERER)}`
-  }));
+  const proxiedSubtitles = buildProxiedSubtitleTracks(subtitles);
+  const streamType = /\.m3u8(?:[?#]|$)/i.test(streamConfig.src) ? 'hls' : 'mp4';
 
   const requestedModeMismatch = (mode === 'cantonese' || mode === 'dub') && serverInfo.mode !== mode;
   const audioNotice = requestedModeMismatch
@@ -429,6 +617,8 @@ async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode
     availableSources: buildSourceList('hianime', { hasYouTube }),
     streamUrl: streamConfig.src,
     proxiedStreamUrl,
+    type: streamType,
+    headers,
     subtitles,
     proxiedSubtitles,
     referer: DEFAULT_REFERER,
@@ -437,13 +627,13 @@ async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode
 }
 
 // Main Export: Resolve stream for any anime with multi-source support
-export async function resolveStream({ 
-  animeTitle, 
-  candidates = [], 
-  episode = 1, 
-  mode = 'sub', 
-  quality = 'best', 
-  maxAiredCap = null, 
+export async function resolveStream({
+  animeTitle,
+  candidates = [],
+  episode = 1,
+  mode = 'sub',
+  quality = 'best',
+  maxAiredCap = null,
   source = 'auto',
   tmdbId = null,
   anilistId = null,
@@ -454,8 +644,38 @@ export async function resolveStream({
   bahamutCookie = '',
   enabledSources = null,
   enableWebEmbedFallback = true,
-  customEmbedTemplate = ''
+  customEmbedTemplate = '',
+  // Settings-driven resolver options (also accepted nested under `options`)
+  options = null,
+  primary5dmDomain,
+  autoConvertSearchTradToSimp,
+  autoSourceFallback,
+  sourcePriorityOrder,
+  resolverTimeoutMs,
+  circuitBreakerCooldownMinutes,
+  customUserAgent,
+  proxyMode,
+  customProxyUrl,
+  enableDohDns,
+  maxStreamRetryCount,
+  shareSessionCookiesWithResolver
 }) {
+  const runtime = resolveResolverOptions(options, {
+    primary5dmDomain,
+    autoConvertSearchTradToSimp,
+    autoSourceFallback,
+    sourcePriorityOrder,
+    resolverTimeoutMs,
+    circuitBreakerCooldownMinutes,
+    customUserAgent,
+    proxyMode,
+    customProxyUrl,
+    enableDohDns,
+    maxStreamRetryCount,
+    shareSessionCookiesWithResolver
+  });
+  const userAgent = runtime.customUserAgent || USER_AGENT;
+
   const queryCandidates = [
     ...(Array.isArray(candidates) ? candidates : (typeof candidates === 'string' ? candidates.split(/\|\||\||,/) : [])),
     ...(Array.isArray(synonyms) ? synonyms : []),
@@ -490,47 +710,92 @@ export async function resolveStream({
   }
 
   const trySource = async (srcId) => {
+    // Every source receives the full runtime option bag (user-agent, proxy, cookies, 5dm domain, ...).
+    const sourceOptions = { ...runtime, userAgent };
     switch (srcId) {
       case 'anime1': {
-        const res = await resolveAnime1Stream({ title: animeTitle, candidates: queryCandidates, episode });
+        const res = await resolveAnime1Stream({ title: animeTitle, candidates: queryCandidates, episode, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'anime1', availableSources: buildSourceList('anime1', { hasYouTube }) } : res;
       }
       case '5dm': {
-        const res = await resolveFiveDmStream({ title: animeTitle, candidates: queryCandidates, episode });
+        const res = await resolveFiveDmStream({ title: animeTitle, candidates: queryCandidates, episode, options: sourceOptions });
         return res?.success ? { ...res, activeSource: '5dm', availableSources: buildSourceList('5dm', { hasYouTube }) } : res;
       }
       case 'bahamut': {
-        const res = await resolveBahamutStream({ title: animeTitle, candidates: queryCandidates, episode, bahamutCookie });
+        const res = await resolveBahamutStream({ title: animeTitle, candidates: queryCandidates, episode, bahamutCookie, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'bahamut', availableSources: buildSourceList('bahamut', { hasYouTube }) } : res;
       }
       case 'allanime': {
-        const res = await resolveAllAnimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, anilistId });
+        const res = await resolveAllAnimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, anilistId, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'allanime', availableSources: buildSourceList('allanime', { hasYouTube }) } : res;
       }
       case 'gogoanime': {
-        const res = await resolveGogoanimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, season });
+        const res = await resolveGogoanimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, season, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'gogoanime', availableSources: buildSourceList('gogoanime', { hasYouTube }) } : res;
       }
       case 'framextv': {
-        const res = await resolveFramexStream({ title: animeTitle, candidates: queryCandidates, episode, season, anilistId, tmdbId, mode });
+        const res = await resolveFramexStream({ title: animeTitle, candidates: queryCandidates, episode, season, anilistId, tmdbId, mode, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'framextv', availableSources: buildSourceList('framextv', { hasYouTube }) } : res;
       }
       case 'hianime': {
-        return await resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube });
+        return await resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube, userAgent });
       }
       case 'webembed': {
-        const res = await resolveWebEmbedStream({ title: animeTitle, episode, mode, anilistId, customEmbedTemplate });
+        const res = await resolveWebEmbedStream({ title: animeTitle, episode, mode, anilistId, customEmbedTemplate, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'webembed', availableSources: buildSourceList('webembed', { hasYouTube }) } : res;
       }
       case 'youtube': {
         if (!hasYouTube) return { success: false, error: 'YouTube 無此系列影集' };
-        const res = await resolveYouTubeStream({ title: animeTitle, candidates: queryCandidates, episode, anilistId });
+        const res = await resolveYouTubeStream({ title: animeTitle, candidates: queryCandidates, episode, anilistId, options: sourceOptions });
         return res?.success ? { ...res, activeSource: 'youtube', availableSources: buildSourceList('youtube', { hasYouTube: true }) } : res;
       }
       default:
         return { success: false, error: `Unknown source: ${srcId}` };
     }
   };
+
+  /**
+   * Run one source under the hard per-source wall-clock cap, retrying transient
+   * timeout/network failures up to `maxStreamRetryCount` times.
+   */
+  const attemptSource = async (srcId) => {
+    let attempt = 0;
+    for (;;) {
+      try {
+        const res = await withHardTimeout(
+          Promise.resolve().then(() => trySource(srcId)),
+          runtime.resolverTimeoutMs,
+          `[${SOURCE_LABELS[srcId] || srcId}]`
+        );
+        if (isTransientResult(res) && attempt < runtime.maxStreamRetryCount) {
+          attempt++;
+          console.warn(`[StreamResolver] "${srcId}" transient failure (${res?.reasonCode || 'UNKNOWN'}), retry ${attempt}/${runtime.maxStreamRetryCount}`);
+          await sleep(120 * attempt);
+          continue;
+        }
+        return res;
+      } catch (err) {
+        if (isTransientError(err) && attempt < runtime.maxStreamRetryCount) {
+          attempt++;
+          console.warn(`[StreamResolver] "${srcId}" transient error (${err.message}), retry ${attempt}/${runtime.maxStreamRetryCount}`);
+          await sleep(120 * attempt);
+          continue;
+        }
+        throw err;
+      }
+    }
+  };
+
+  const buildAttemptError = (srcId, res, extra = {}) => ({
+    source: srcId,
+    name: SOURCE_LABELS[srcId] || srcId,
+    statusCode: res?.statusCode ?? null,
+    reasonCode: res?.reasonCode || 'FAILED',
+    reason: res?.error || `${SOURCE_LABELS[srcId] || srcId} 解析失敗`,
+    blocked: isBlockedSourceResult(res),
+    externalSearchUrl: res?.externalSearchUrl || null,
+    ...extra
+  });
 
   // Explicit single-source selection
   if (source && source !== 'auto') {
@@ -547,20 +812,19 @@ export async function resolveStream({
       };
     }
     try {
-      const res = await trySource(source);
-      if (res?.success) return res;
+      const res = await attemptSource(source);
+      if (res?.success) {
+        clearBlockedSource(source);
+        return res;
+      }
       if (res?.ipBlocked || res?.reasonCode === 'IP_BLOCKED_1018') {
         ipBlockedBreaker.set(source, {
           reasonCode: 'IP_BLOCKED_1018',
           reason: res.error || `${SOURCE_LABELS[source] || source} IP 冷卻中（已暫停請求 24 小時）`
         });
       }
-      if (res?.blocked || res?.reasonCode === 'CLOUDFLARE_403' || res?.statusCode === 403) {
-        blockedSourceBreaker.set(source, {
-          statusCode: res.statusCode || 403,
-          reasonCode: res.reasonCode || 'CLOUDFLARE_403',
-          reason: res.error || `${SOURCE_LABELS[source] || source} 回傳 HTTP 403`
-        });
+      if (isBlockedSourceResult(res)) {
+        tripBlockedSource(source, res, runtime.circuitBreakerCooldownMinutes);
       }
       const errMsg = res?.error || `${SOURCE_LABELS[source] || source} 找不到《${animeTitle}》第 ${episode} 集。`;
       return {
@@ -570,41 +834,38 @@ export async function resolveStream({
         error: errMsg,
         statusCode: res?.statusCode || null,
         reasonCode: res?.reasonCode || null,
+        blocked: isBlockedSourceResult(res),
         externalSearchUrl: res?.externalSearchUrl || null,
-        attemptErrors: [{
-          source,
-          name: SOURCE_LABELS[source] || source,
-          statusCode: res?.statusCode || null,
-          reasonCode: res?.reasonCode || 'FAILED',
-          reason: errMsg,
-          externalSearchUrl: res?.externalSearchUrl || null
-        }],
+        attemptErrors: [buildAttemptError(source, res, { reason: errMsg })],
         geoBlocked: Boolean(res?.geoBlocked),
         requiresVipCookie: Boolean(res?.requiresVipCookie),
         suggestedFallback: 'auto'
       };
     } catch (err) {
       const errMsg = err.message || `${SOURCE_LABELS[source] || source} 解析失敗。`;
+      const reasonCode = err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION');
       return {
         success: false,
         activeSource: source,
         availableSources: buildSourceList(source, { hasYouTube }),
         error: errMsg,
         statusCode: err.statusCode || null,
-        reasonCode: err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION'),
+        reasonCode,
+        externalSearchUrl: err.externalSearchUrl || null,
         attemptErrors: [{
           source,
           name: SOURCE_LABELS[source] || source,
           statusCode: err.statusCode || null,
-          reasonCode: err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION'),
-          reason: errMsg
+          reasonCode,
+          reason: errMsg,
+          externalSearchUrl: err.externalSearchUrl || null
         }],
         suggestedFallback: 'auto'
       };
     }
   }
 
-  // Language-aware Auto Failover chain
+  // Language-aware Auto Failover chain (respects sourcePriorityOrder / autoSourceFallback)
   const defaultEnabled = {
     anime1: true,
     '5dm': true,
@@ -619,16 +880,23 @@ export async function resolveStream({
     ? { ...defaultEnabled, ...enabledSources }
     : defaultEnabled;
 
-  const order = getAutoFailoverOrder(lang);
-  if (enableWebEmbedFallback && activeFlags.webembed !== false) {
-    order.push('webembed');
-  }
+  const order = buildAutoSourceOrder({
+    lang,
+    sourcePriorityOrder: runtime.sourcePriorityOrder,
+    enabledFlags: activeFlags,
+    hasYouTube,
+    enableWebEmbedFallback
+  });
+  // autoSourceFallback=false: only the first enabled source is attempted in auto mode.
+  const plannedOrder = runtime.autoSourceFallback ? order : order.slice(0, 1);
+
   const attemptErrors = [];
   let lastError = null;
-  for (const srcId of order) {
-    if (srcId === 'youtube' && !hasYouTube) continue;
-    if (activeFlags[srcId] === false) continue;
+  let lastBlockedResult = null;
+  let lastFailureResult = null;
+  let lastThrownMeta = null;
 
+  for (const srcId of plannedOrder) {
     // 24h hard circuit breaker for IP-blocked sources (e.g. Bahamut code=1018)
     const ipTripped = ipBlockedBreaker.get(srcId);
     if (ipTripped) {
@@ -642,8 +910,8 @@ export async function resolveStream({
       continue;
     }
 
-    // Fast-skip sources recently tripped by Cloudflare 403 in Auto mode
-    const tripped = blockedSourceBreaker.get(srcId);
+    // Fast-skip sources recently tripped by Cloudflare 403 (cooldown from settings)
+    const tripped = getBlockedSource(srcId);
     if (tripped) {
       attemptErrors.push({
         source: srcId,
@@ -651,14 +919,17 @@ export async function resolveStream({
         statusCode: tripped.statusCode || 403,
         reasonCode: tripped.reasonCode || 'CLOUDFLARE_403',
         reason: `${tripped.reason}（自動線路已暫時略過）`,
+        blocked: true,
+        externalSearchUrl: tripped.externalSearchUrl || null,
         skipped: true
       });
       continue;
     }
 
     try {
-      const res = await trySource(srcId);
+      const res = await attemptSource(srcId);
       if (res?.success) {
+        clearBlockedSource(srcId);
         console.log(`[StreamResolver] Auto-failover resolved via "${srcId}" for "${animeTitle}" Ep ${episode}`);
         return res;
       }
@@ -668,45 +939,67 @@ export async function resolveStream({
           reason: res.error || `${SOURCE_LABELS[srcId] || srcId} IP 冷卻中`
         });
       }
-      if (res?.blocked || res?.reasonCode === 'CLOUDFLARE_403' || res?.statusCode === 403) {
-        blockedSourceBreaker.set(srcId, {
-          statusCode: res.statusCode || 403,
-          reasonCode: res.reasonCode || 'CLOUDFLARE_403',
-          reason: res.error || `${SOURCE_LABELS[srcId] || srcId} 回傳 HTTP 403`
-        });
+      if (isBlockedSourceResult(res)) {
+        tripBlockedSource(srcId, res, runtime.circuitBreakerCooldownMinutes);
+        lastBlockedResult = res;
       }
+      lastFailureResult = res;
       const errMsg = res?.error || `${SOURCE_LABELS[srcId] || srcId} 查無此集數`;
       lastError = errMsg;
-      attemptErrors.push({
-        source: srcId,
-        name: SOURCE_LABELS[srcId] || srcId,
-        statusCode: res?.statusCode || null,
-        reasonCode: res?.reasonCode || 'FAILED',
-        reason: errMsg,
-        externalSearchUrl: res?.externalSearchUrl || null
-      });
+      attemptErrors.push(buildAttemptError(srcId, res, { reason: errMsg }));
     } catch (err) {
       const errMsg = err.message || '連線異常';
+      const reasonCode = err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION');
       lastError = errMsg;
+      lastThrownMeta = {
+        reasonCode,
+        statusCode: err.statusCode || null,
+        externalSearchUrl: err.externalSearchUrl || null
+      };
       attemptErrors.push({
         source: srcId,
         name: SOURCE_LABELS[srcId] || srcId,
         statusCode: err.statusCode || null,
-        reasonCode: err.name === 'TimeoutError' ? 'TIMEOUT' : (err.reasonCode || 'EXCEPTION'),
-        reason: errMsg
+        reasonCode,
+        reason: errMsg,
+        blocked: false,
+        externalSearchUrl: err.externalSearchUrl || null
       });
       console.warn(`[StreamResolver] Source "${srcId}" failed: ${err.message}. Trying next...`);
     }
   }
 
+  if (plannedOrder.length === 0) {
+    return {
+      success: false,
+      error: `${animeTitle} 沒有啟用任何可用的播放線路，請在「設定」開啟至少一個來源。`,
+      reasonCode: 'NO_SOURCE_ENABLED',
+      lastError: null,
+      attemptErrors,
+      animeTitle,
+      episode,
+      mode,
+      availableSources: buildSourceList('auto', { hasYouTube })
+    };
+  }
+
+  const blockedAttempts = attemptErrors.filter(a => a.blocked);
+  const primaryBlocked = lastBlockedResult || blockedAttempts[0] || null;
+  const fallbackResult = lastFailureResult || null;
   return {
     success: false,
     error: `所有自動線路皆無法取得《${animeTitle}》第 ${episode} 集（已嘗試 ${attemptErrors.length} 個來源）。`,
     lastError,
     attemptErrors,
+    attemptSources: plannedOrder,
     animeTitle,
     episode,
     mode,
+    // Surface the most actionable blocked diagnostic (reason code / status / site search link).
+    reasonCode: primaryBlocked?.reasonCode || fallbackResult?.reasonCode || lastThrownMeta?.reasonCode || null,
+    statusCode: primaryBlocked?.statusCode || fallbackResult?.statusCode || lastThrownMeta?.statusCode || null,
+    blocked: blockedAttempts.length > 0,
+    externalSearchUrl: primaryBlocked?.externalSearchUrl || fallbackResult?.externalSearchUrl || lastThrownMeta?.externalSearchUrl || null,
     availableSources: buildSourceList('auto', { hasYouTube })
   };
 }
@@ -764,6 +1057,6 @@ export async function getAvailableEpisodes(queryOrCandidates, forceRefresh = fal
 }
 
 export const resolveStreamWithFailover = resolveStream;
-export default { resolveStream, resolveStreamWithFailover, buildSourceList, getAutoFailoverOrder, getAvailableEpisodes };
+export default { resolveStream, resolveStreamWithFailover, buildSourceList, getAutoFailoverOrder, getAvailableEpisodes, resolveResolverOptions };
 
 

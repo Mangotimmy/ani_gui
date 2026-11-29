@@ -1,6 +1,7 @@
 // server/services/sources/gogoanime.js - Gogoanime / Anitaku Stream Resolver
 // Multi-mirror scraper with direct Vidmoly 1080p HLS extraction & MegaPlay HD Embed fallback
 import { BoundedCache } from '../cache.js';
+import { normalizeSubtitleTracks } from '../subtitleTracks.js';
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -211,7 +212,14 @@ export async function resolveGogoanimeStream({
         if (vidmolyMatch) {
           const directM3u8 = await extractVidmolyM3u8(vidmolyMatch[1], mirror);
           if (directM3u8) {
-            const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(directM3u8)}&referer=${encodeURIComponent('https://vidmoly.net/')}`;
+            const vidmolyReferer = 'https://vidmoly.net/';
+            const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(directM3u8)}&referer=${encodeURIComponent(vidmolyReferer)}`;
+            const headers = {
+              Referer: vidmolyReferer,
+              'User-Agent': USER_AGENT,
+              Origin: 'https://vidmoly.net'
+            };
+            const subtitles = normalizeSubtitleTracks({ tracks: [], referer: vidmolyReferer, headers, source: 'gogoanime' });
             const result = {
               success: true,
               source: 'gogoanime',
@@ -221,8 +229,10 @@ export async function resolveGogoanimeStream({
               streamUrl: directM3u8,
               proxiedStreamUrl,
               isEmbed: false,
-              referer: 'https://vidmoly.net/',
-              subtitles: [],
+              type: 'hls',
+              headers,
+              referer: vidmolyReferer,
+              subtitles,
               proxiedSubtitles: []
             };
             gogoCache.set(cacheKey, result);
@@ -235,6 +245,16 @@ export async function resolveGogoanimeStream({
         if (iframeMatch) {
           let embedUrl = iframeMatch[1];
           if (embedUrl.startsWith('//')) embedUrl = 'https:' + embedUrl;
+          let embedOrigin = mirror;
+          try {
+            embedOrigin = new URL(embedUrl).origin;
+          } catch {}
+          const headers = {
+            Referer: mirror,
+            'User-Agent': USER_AGENT,
+            Origin: embedOrigin
+          };
+          const subtitles = normalizeSubtitleTracks({ tracks: [], referer: mirror, headers, source: 'gogoanime' });
           const result = {
             success: true,
             source: 'gogoanime',
@@ -244,8 +264,10 @@ export async function resolveGogoanimeStream({
             streamUrl: embedUrl,
             proxiedStreamUrl: embedUrl,
             isEmbed: true,
+            type: 'embed',
+            headers,
             referer: mirror,
-            subtitles: [],
+            subtitles,
             proxiedSubtitles: []
           };
           gogoCache.set(cacheKey, result);

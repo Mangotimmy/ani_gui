@@ -1,5 +1,6 @@
 // server/services/sources/allanime.js - Official pystardust/ani-cli Miruro.cx Stream Engine
 import { BoundedCache } from '../cache.js';
+import { normalizeSubtitleTracks, buildProxiedSubtitleTracks, buildAiTranslatedSubtitleTracks } from '../subtitleTracks.js';
 
 const MIRURO_BASE = 'https://miruro.cx';
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -309,39 +310,35 @@ export async function resolveMiruroStream({
     const referer = picked.referer || `${MIRURO_BASE}/`;
     const isMp4 = picked.format !== 'hls' && !picked.url.includes('.m3u8');
     const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(picked.url)}&referer=${encodeURIComponent(referer)}`;
+    const headers = {
+      Referer: referer,
+      'User-Agent': USER_AGENT,
+      Origin: MIRURO_BASE
+    };
 
-    const rawSubs = parsed.subtitles.map(s => ({
-      lang: s.lang || 'Subtitles',
-      url: s.url,
-      default: Boolean(s.default)
-    }));
+    const baseSubs = normalizeSubtitleTracks({
+      tracks: parsed.subtitles,
+      referer,
+      headers,
+      source: 'allanime'
+    });
 
-    const hasZh = rawSubs.some(s => /chinese|繁|简|簡|zh|cht|chs/i.test(s.lang));
-    const finalSubs = [...rawSubs];
-    if (!hasZh && rawSubs.length > 0) {
-      const baseSub = rawSubs.find(s => /en/i.test(s.lang)) || rawSubs[0];
+    const labelOf = (sub) => `${sub.lang || ''} ${sub.label || ''} ${sub.langCode || ''}`;
+    const hasZh = baseSubs.some(s => /chinese|繁|简|簡|中文|cht|chs|\bzh\b/i.test(labelOf(s)));
+    const finalSubs = [...baseSubs];
+    if (!hasZh) {
+      const baseSub = baseSubs.find(s => /eng|english|\ben\b/i.test(labelOf(s))) || baseSubs[0];
       if (baseSub?.url) {
-        finalSubs.unshift(
-          {
-            lang: '繁體中文 (TW/HK - AI繁中)',
-            url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(referer)}&to=zh-TW`,
-            default: true,
-            isAutoTranslated: true
-          },
-          {
-            lang: '简体中文 (CN - AI简中)',
-            url: `/api/subtitles/translate?url=${encodeURIComponent(baseSub.url)}&referer=${encodeURIComponent(referer)}&to=zh-CN`,
-            default: false,
-            isAutoTranslated: true
-          }
-        );
+        finalSubs.unshift(...buildAiTranslatedSubtitleTracks({
+          url: baseSub.url,
+          referer,
+          headers,
+          source: 'allanime'
+        }));
       }
     }
 
-    const proxiedSubtitles = finalSubs.map(s => ({
-      ...s,
-      url: s.isAutoTranslated ? s.url : `/api/proxy?url=${encodeURIComponent(s.url)}&referer=${encodeURIComponent(referer)}`
-    }));
+    const proxiedSubtitles = buildProxiedSubtitleTracks(finalSubs);
 
     return {
       success: true,
@@ -352,6 +349,8 @@ export async function resolveMiruroStream({
       streamUrl: picked.url,
       proxiedStreamUrl,
       isMp4,
+      type: isMp4 ? 'mp4' : 'hls',
+      headers,
       subtitles: finalSubs,
       proxiedSubtitles,
       referer

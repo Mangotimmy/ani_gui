@@ -2,6 +2,7 @@
 import * as OpenCC from 'opencc-js';
 import { BoundedCache } from '../cache.js';
 import { lookupAlias, getAliasCandidates } from '../db.js';
+import { normalizeSubtitleTracks } from '../subtitleTracks.js';
 
 const s2t = OpenCC.Converter({ from: 'cn', to: 'tw' });
 
@@ -261,6 +262,12 @@ async function resolveFromAnime1Me(queryList, epNum) {
       const serverLabel = isStreamM3U8 
         ? 'Anime1.me (1080p HLS / 原生繁中硬字)' 
         : 'Anime1.me (1080p MP4 / 原生繁中硬字)';
+      const streamType = isStreamM3U8 ? 'hls' : (isMp4 ? 'mp4' : 'hls');
+      const headers = {
+        Referer: REFERER_ME,
+        'User-Agent': USER_AGENT,
+        Origin: 'https://anime1.me'
+      };
 
       return {
         success: true,
@@ -272,15 +279,20 @@ async function resolveFromAnime1Me(queryList, epNum) {
         proxiedStreamUrl,
         cookies: cookieStr,
         isMp4,
+        type: streamType,
+        headers,
         referer: REFERER_ME,
-        subtitles: [
-          {
+        subtitles: normalizeSubtitleTracks({
+          tracks: [{
             lang: '繁體中文 (Anime1 官方原生內嵌字幕)',
             url: '',
             default: true,
             isEmbedded: true
-          }
-        ],
+          }],
+          referer: REFERER_ME,
+          headers,
+          source: 'anime1'
+        }),
         proxiedSubtitles: []
       };
     } catch (err) {
@@ -357,6 +369,11 @@ async function resolveFromAnime1One(queryList, epNum) {
 
       const rawM3u8 = m3u8Match[1];
       const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(rawM3u8)}&referer=${encodeURIComponent(REFERER_ONE)}`;
+      const headers = {
+        Referer: REFERER_ONE,
+        'User-Agent': USER_AGENT,
+        Origin: 'https://anime1.one'
+      };
 
       return {
         success: true,
@@ -367,15 +384,20 @@ async function resolveFromAnime1One(queryList, epNum) {
         streamUrl: rawM3u8,
         proxiedStreamUrl,
         isMp4: false,
+        type: 'hls',
+        headers,
         referer: REFERER_ONE,
-        subtitles: [
-          {
+        subtitles: normalizeSubtitleTracks({
+          tracks: [{
             lang: '繁體中文 (Anime1 內嵌字幕)',
             url: '',
             default: true,
             isEmbedded: true
-          }
-        ],
+          }],
+          referer: REFERER_ONE,
+          headers,
+          source: 'anime1'
+        }),
         proxiedSubtitles: []
       };
     } catch (err) {

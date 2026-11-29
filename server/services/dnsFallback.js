@@ -8,6 +8,16 @@ const FALLBACK_DNS_SERVERS = ['1.1.1.1', '8.8.8.8', '1.0.0.1', '8.8.4.4'];
 let isConfigured = false;
 const dohCache = new Map(); // hostname -> { ip, expireAt }
 
+/**
+ * DNS-over-HTTPS can be disabled by the user (Settings -> 啟用 DoH DNS).
+ * The Electron main process mirrors that flag into ANIFLIX_ENABLE_DOH, using either the compact
+ * "0" form or the explicit "false" form, so both are treated as disabled.
+ */
+function isDohEnabled() {
+  const raw = String(process.env.ANIFLIX_ENABLE_DOH ?? '1').trim().toLowerCase();
+  return !(raw === '0' || raw === 'false' || raw === 'off' || raw === 'no');
+}
+
 function fetchDnsJson(url, timeoutMs = 2500) {
   return new Promise((resolve) => {
     let timer = null;
@@ -55,6 +65,8 @@ function fetchDnsJson(url, timeoutMs = 2500) {
 }
 
 export async function dohLookup(hostname) {
+  if (!isDohEnabled()) return null;
+
   const cached = dohCache.get(hostname);
   if (cached && Date.now() < cached.expireAt) {
     return cached.ip;
@@ -134,15 +146,18 @@ export async function setupDnsFallback() {
         }
 
         // 2. Resilient Fallback: DNS-over-HTTPS (Parallel DoH via Cloudflare, Google, AliDNS)
-        try {
-          const dohIp = await dohLookup(hostname);
-          if (dohIp) {
-            if (options && options.all) {
-              return callback(null, [{ address: dohIp, family: 4 }]);
+        //    Skipped entirely when the user disabled DoH (ANIFLIX_ENABLE_DOH=0).
+        if (isDohEnabled()) {
+          try {
+            const dohIp = await dohLookup(hostname);
+            if (dohIp) {
+              if (options && options.all) {
+                return callback(null, [{ address: dohIp, family: 4 }]);
+              }
+              return callback(null, dohIp, 4);
             }
-            return callback(null, dohIp, 4);
-          }
-        } catch {}
+          } catch {}
+        }
 
         // 3. Fallback to UDP resolve4 if DoH was unreachable
         dns.resolve4(hostname, (rErr, addrs) => {
@@ -165,7 +180,9 @@ export async function setupDnsFallback() {
     });
 
     setGlobalDispatcher(agent);
-    console.log('[DNS] Resilient multi-provider DNS fallback successfully configured (DoH + IPv4 Priority).');
+    console.log(
+      `[DNS] Resilient multi-provider DNS fallback successfully configured (${isDohEnabled() ? 'DoH + IPv4 Priority' : 'DoH disabled by setting, IPv4 Priority'}).`
+    );
   } catch (err) {
     console.warn('[DNS] undici dispatcher skipped, continuing with standard DNS:', err.message);
   }

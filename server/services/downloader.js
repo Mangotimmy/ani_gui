@@ -20,6 +20,9 @@ class DownloadManager {
     this.listeners = new Set(); // SSE client response streams
     this.maxConcurrent = 3;
     this.downloadDir = DEFAULT_DOWNLOAD_DIR;
+    // Downloader settings (mirrored from the 63-key app settings by applySettings()).
+    this.speedLimitMBps = 0; // 0 = unlimited (yt-dlp --limit-rate)
+    this.autoEmbedSubtitles = true; // yt-dlp --embed-subs --write-subs
 
     if (!fs.existsSync(this.downloadDir)) {
       fs.mkdirSync(this.downloadDir, { recursive: true });
@@ -50,6 +53,55 @@ class DownloadManager {
       this.downloadDir = this.ensureDirSafe(dir);
     }
     return this.downloadDir;
+  }
+
+  /** Change the maximum number of parallel downloads and start queued work immediately. */
+  setMaxConcurrent(value) {
+    const next = Number(value);
+    if (!Number.isFinite(next) || next < 1) return this.maxConcurrent;
+    this.maxConcurrent = Math.max(1, Math.min(10, Math.round(next)));
+    try {
+      this.processQueue();
+    } catch {}
+    return this.maxConcurrent;
+  }
+
+  /**
+   * Apply the user's downloader settings.
+   * Called at server startup and after every POST /api/settings.
+   * @param {{maxConcurrent?:number, speedLimitMBps?:number, autoEmbedSubtitles?:boolean, downloadDir?:string}} [settings]
+   */
+  applySettings(settings = {}) {
+    if (!settings || typeof settings !== 'object') return this.getSettings();
+
+    if (settings.maxConcurrent !== undefined) {
+      this.setMaxConcurrent(settings.maxConcurrent);
+    }
+
+    if (settings.speedLimitMBps !== undefined) {
+      const limit = Number(settings.speedLimitMBps);
+      this.speedLimitMBps = Number.isFinite(limit) && limit > 0 ? Math.min(1000, limit) : 0;
+    }
+
+    if (settings.autoEmbedSubtitles !== undefined) {
+      this.autoEmbedSubtitles = Boolean(settings.autoEmbedSubtitles);
+    }
+
+    // An empty downloadDir means "use the platform default folder".
+    if (typeof settings.downloadDir === 'string') {
+      this.setDownloadDir(settings.downloadDir.trim() || DEFAULT_DOWNLOAD_DIR);
+    }
+
+    return this.getSettings();
+  }
+
+  getSettings() {
+    return {
+      maxConcurrent: this.maxConcurrent,
+      speedLimitMBps: this.speedLimitMBps,
+      autoEmbedSubtitles: this.autoEmbedSubtitles,
+      downloadDir: this.downloadDir
+    };
   }
 
   addSubscriber(res) {
@@ -185,6 +237,10 @@ class DownloadManager {
       '--file-access-retries', '5',
       '--socket-timeout', '15',
       '--downloader-args', 'ffmpeg_i:-hwaccel auto',
+      // Speed limit (0 = unlimited) mirrors the downloadSpeedLimitMBps app setting.
+      ...(this.speedLimitMBps > 0 ? ['--limit-rate', `${this.speedLimitMBps}M`] : []),
+      // Subtitle embedding mirrors autoEmbedSubtitlesInDownload.
+      ...(this.autoEmbedSubtitles ? ['--embed-subs', '--write-subs'] : []),
       '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
       '--referer', task.referer || 'https://zokoanime.video/',
       '-o', outputPath,

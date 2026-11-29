@@ -1,5 +1,6 @@
 // server/services/sources/framextv.js - FramexTV HD Stream & Embed Resolver
 import { BoundedCache } from '../cache.js';
+import { normalizeSubtitleTracks, buildProxiedSubtitleTracks } from '../subtitleTracks.js';
 
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const REFERER = 'https://framextv.xyz/';
@@ -118,19 +119,30 @@ export async function resolveFramexStream({
         }
 
         const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(sourceUrl)}&referer=${encodeURIComponent(rawReferer)}`;
-        const subtitles = (data.subtitles || []).map(s => {
+        const headers = {
+          Referer: rawReferer,
+          'User-Agent': USER_AGENT,
+          Origin: host
+        };
+        const rawTracks = (data.subtitles || []).map(s => {
           let subUrl = s.url || '';
           if (subUrl.startsWith('/')) subUrl = host + subUrl;
           return {
-            lang: s.label || s.lang || s.language || 'English',
             url: subUrl,
-            default: s.lang === 'en' || s.language === 'en'
+            label: s.label || s.lang || s.language || 'English',
+            language: s.lang || s.language || '',
+            default: s.lang === 'en' || s.language === 'en' || Boolean(s.default)
           };
         }).filter(s => /^https?:\/\//i.test(s.url));
-        const proxiedSubtitles = subtitles.map(s => ({
-          ...s,
-          url: `/api/proxy?url=${encodeURIComponent(s.url)}&referer=${encodeURIComponent(rawReferer)}`
-        }));
+        const subtitles = normalizeSubtitleTracks({
+          tracks: rawTracks,
+          referer: rawReferer,
+          headers,
+          source: 'framextv'
+        });
+        const proxiedSubtitles = buildProxiedSubtitleTracks(subtitles);
+        const sourceType = String(data.sources[0].type || '').toLowerCase();
+        const isHls = sourceType === 'hls' || /\.m3u8(?:[?#]|$)/i.test(sourceUrl);
 
         const result = {
           success: true,
@@ -141,6 +153,8 @@ export async function resolveFramexStream({
           streamUrl: sourceUrl,
           proxiedStreamUrl,
           isEmbed: false, // Plays natively in VideoPlayer through /api/proxy (no browser CORS)
+          type: isHls ? 'hls' : 'mp4',
+          headers,
           referer: rawReferer,
           subtitles,
           proxiedSubtitles

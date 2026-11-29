@@ -18,7 +18,13 @@ if (!fs.existsSync(DATA_DIR)) {
 
 const DB_PATH = path.join(DATA_DIR, 'aniflix.db');
 const FALLBACK_JSON_PATH = path.join(DATA_DIR, 'aniflix_store.json');
-const SEARCH_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+// Metadata cache lifetime. ANIFLIX_METADATA_TTL_HOURS mirrors the metadataCacheTtlHours app
+// setting (Electron/launcher exports it before the server boots; 0 disables the TTL cache).
+const METADATA_TTL_HOURS = (() => {
+  const raw = Number(process.env.ANIFLIX_METADATA_TTL_HOURS);
+  return Number.isFinite(raw) && raw >= 0 ? Math.min(24 * 365, raw) : 24;
+})();
+const SEARCH_TTL_MS = Math.max(0, METADATA_TTL_HOURS) * 60 * 60 * 1000; // default 24 hours
 
 // Pre-populate common anime aliases and abbreviations
 const SEED_ALIASES = [

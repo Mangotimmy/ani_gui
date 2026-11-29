@@ -43,8 +43,9 @@ RUN npm ci --omit=dev
 # Copy built frontend assets
 COPY --from=builder /app/dist ./dist
 
-# Copy backend server
+# Copy backend server + shared settings defaults (imported by server/index.js)
 COPY server ./server
+COPY shared ./shared
 
 # Prepare volume directories with correct permissions for node user
 RUN mkdir -p /downloads /data && chown -R node:node /downloads /data /app

@@ -1,5 +1,23 @@
 // src/utils/dataExport.js - Comprehensive User Data Backup, Export & Import Utility
 // Supports JSON, XML, and CSV formats for AniFlix user data (Favorites, Watch History, Settings, Progress)
+import { getCachedAppSettings, saveAppSettings } from './appSettings.js';
+
+function collectAppSettings() {
+  try {
+    return getCachedAppSettings();
+  } catch {
+    return null;
+  }
+}
+
+function applyImportedAppSettings(candidate) {
+  if (!candidate || typeof candidate !== 'object') return;
+  try {
+    // Fire-and-forget: the settings store persists through the desktop bridge or REST.
+    const promise = saveAppSettings(candidate);
+    if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+  } catch {}
+}
 
 /**
  * Collects all current user data from browser localStorage
@@ -12,6 +30,8 @@ export function collectUserData() {
       lang: localStorage.getItem('aniflix_lang') || 'zh-TW',
       hideR18: localStorage.getItem('aniflix_hide_r18') === 'true',
     },
+    // The 63-key application settings travel with every JSON backup and are re-applied on import.
+    appSettings: collectAppSettings(),
     favorites: [],
     watchHistory: [],
     playbackProgress: {}
@@ -60,6 +80,9 @@ export function exportToXml(data = collectUserData()) {
   xml += `  <Settings>\n`;
   xml += `    <Language>${escapeXml(data.settings.lang)}</Language>\n`;
   xml += `    <HideR18>${data.settings.hideR18}</HideR18>\n`;
+  if (data.appSettings) {
+    xml += `    <AppSettingsJson>${escapeXml(JSON.stringify(data.appSettings))}</AppSettingsJson>\n`;
+  }
   xml += `  </Settings>\n`;
 
   // Favorites
@@ -175,6 +198,12 @@ export function restoreFromJson(jsonObj) {
       localStorage.setItem('aniflix_hide_r18', String(jsonObj.settings.hideR18));
     }
   }
+  // Apply the 63-key application settings (both the top-level and legacy nested shapes).
+  if (jsonObj.appSettings && typeof jsonObj.appSettings === 'object') {
+    applyImportedAppSettings(jsonObj.appSettings);
+  } else if (jsonObj.settings?.appSettings && typeof jsonObj.settings.appSettings === 'object') {
+    applyImportedAppSettings(jsonObj.settings.appSettings);
+  }
   if (jsonObj.playbackProgress && typeof jsonObj.playbackProgress === 'object') {
     for (const [k, v] of Object.entries(jsonObj.playbackProgress)) {
       if (k.startsWith('aniflix_progress_') && v) {
@@ -202,6 +231,14 @@ export function restoreFromXml(xmlStr) {
     const hideR18 = doc.querySelector('Settings > HideR18')?.textContent;
     if (lang) localStorage.setItem('aniflix_lang', lang);
     if (hideR18) localStorage.setItem('aniflix_hide_r18', hideR18);
+
+    // Parse the 63-key app settings JSON payload (when present)
+    const appSettingsRaw = doc.querySelector('Settings > AppSettingsJson')?.textContent;
+    if (appSettingsRaw) {
+      try {
+        applyImportedAppSettings(JSON.parse(appSettingsRaw));
+      } catch {}
+    }
 
     // Parse Favorites
     const animeNodes = doc.querySelectorAll('Favorites > Anime');

@@ -9,6 +9,7 @@
 // Precedence:
 //   1. ANIFLIX_DATA_DIR  (Docker: /data, Electron: userData, user override)
 //   2. <server>/data     (repository checkout default, where aniflix.db already lives)
+// Cache files additionally honour ANIFLIX_CACHE_DIR (see resolveWritableCacheDir).
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -38,9 +39,21 @@ export function ensureDir(dir) {
   }
 }
 
-// A writable cache root: prefer DATA_DIR, fall back to the OS temp dir when the data
-// directory is read-only (e.g. a locked-down container mount).
+// A writable cache root: prefer ANIFLIX_CACHE_DIR, then DATA_DIR/cache, and finally the OS
+// temp dir when the data directory is read-only (e.g. a locked-down container mount).
 export function resolveWritableCacheDir() {
+  const envCacheDir = (process.env.ANIFLIX_CACHE_DIR || '').trim();
+  if (envCacheDir) {
+    const resolved = path.resolve(envCacheDir);
+    if (ensureDir(resolved)) {
+      try {
+        fs.accessSync(resolved, fs.constants.W_OK);
+        return resolved;
+      } catch {}
+    }
+    console.warn('[paths] ANIFLIX_CACHE_DIR is not writable, falling back:', resolved);
+  }
+
   const preferred = path.join(DATA_DIR, 'cache');
   if (ensureDir(preferred)) {
     try {

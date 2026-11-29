@@ -5,6 +5,7 @@ import * as OpenCC from 'opencc-js';
 import { BoundedCache } from '../cache.js';
 import { getAliasCandidates } from '../db.js';
 import { verifyTitleMatch } from './anime1.js';
+import { normalizeSubtitleTracks } from '../subtitleTracks.js';
 
 const s2tw = OpenCC.Converter({ from: 'cn', to: 'tw' });
 
@@ -388,6 +389,11 @@ export async function resolveBahamutStream({
     }
 
     const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(srcUrl)}&referer=${encodeURIComponent(REFERER)}`;
+    const headers = {
+      Referer: REFERER,
+      'User-Agent': USER_AGENT,
+      Origin: BASE_URL
+    };
 
     return {
       success: true,
@@ -397,7 +403,12 @@ export async function resolveBahamutStream({
       serverName: tokenData?.vip ? '巴哈姆特動畫瘋 (VIP 1080p HLS / 繁中)' : '巴哈姆特動畫瘋 (HLS / 繁中)',
       streamUrl: srcUrl,
       proxiedStreamUrl,
-      subtitles: [],
+      // Bahamut always serves an HLS master playlist (video_src.php / m3u8.php), even when the
+      // signed URL has no .m3u8 suffix, so it must never be played as a native MP4.
+      isMp4: false,
+      type: 'hls',
+      headers,
+      subtitles: normalizeSubtitleTracks({ tracks: [], referer: REFERER, headers, source: 'bahamut' }),
       proxiedSubtitles: [],
       referer: REFERER
     };

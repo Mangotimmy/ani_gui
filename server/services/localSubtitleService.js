@@ -82,6 +82,62 @@ export function srtToVtt(srtContent) {
     .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
 }
 
+// ---------------------------------------------------------------------------
+// Shared subtitle format detection / normalisation (used by the remote
+// subtitle proxy and the local /import path).
+// ---------------------------------------------------------------------------
+
+/** WebVTT is the only format <track> accepts, so every subtitle passes through here. */
+export function ensureWebVtt(content) {
+  const text = String(content || '')
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n?/g, '\n')
+    // SRT comma millisecond separators are invalid in WebVTT.
+    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  if (/^\s*WEBVTT/i.test(text)) return text;
+  return 'WEBVTT\n\n' + text.replace(/^\s+/, '');
+}
+
+/**
+ * Detects the subtitle container format from the URL extension, the upstream
+ * Content-Type and finally the body itself (headers lie frequently).
+ * @returns {'vtt'|'srt'|'ass'|'unknown'}
+ */
+export function detectSubtitleFormat({ content = '', url = '', contentType = '' } = {}) {
+  let pathname = '';
+  try {
+    pathname = new URL(String(url), 'http://127.0.0.1').pathname.toLowerCase();
+  } catch {
+    pathname = String(url || '').toLowerCase().split('?')[0];
+  }
+  const ct = String(contentType || '').toLowerCase();
+
+  if (/\.(ass|ssa)$/.test(pathname) || ct.includes('ass') || ct.includes('ssa')) return 'ass';
+  if (/\.srt$/.test(pathname) || ct.includes('subrip') || ct.includes('x-subrip')) return 'srt';
+  if (/\.vtt$/.test(pathname) || ct.includes('text/vtt') || ct.includes('webvtt')) return 'vtt';
+
+  const head = String(content || '').replace(/^\uFEFF/, '').trimStart().slice(0, 8192);
+  if (!head) return 'unknown';
+  if (/^WEBVTT/i.test(head)) return 'vtt';
+  if (/^\[Script Info\]/im.test(head) || /^\[Events\]/im.test(head) || /^Dialogue:/im.test(head)) return 'ass';
+  if (/\d{1,2}:\d{2}:\d{2},\d{3}\s*-->/.test(head)) return 'srt';
+  if (/\d{1,2}:\d{2}:\d{2}\.\d{3}\s*-->/.test(head)) return 'vtt';
+  if (/-->/.test(head)) return 'srt';
+  return 'unknown';
+}
+
+/**
+ * Converts any supported subtitle body to WebVTT.
+ * Unknown bodies get a WEBVTT header (never "WEBVTT" twice).
+ */
+export function convertSubtitleToVtt(content, format = '') {
+  const text = String(content || '');
+  const resolved = format && format !== 'unknown' ? format : detectSubtitleFormat({ content: text });
+  if (resolved === 'ass') return assToVtt(text);
+  if (resolved === 'srt') return ensureWebVtt(text);
+  return ensureWebVtt(text);
+}
+
 /**
  * Scans directories for subtitle files matching the anime title and episode
  */

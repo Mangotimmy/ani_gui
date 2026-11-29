@@ -1,4 +1,19 @@
 // server/services/sources/webEmbed.js - Backup Embeddable Website Player (iframe fallback)
+import { normalizeSubtitleTracks } from '../subtitleTracks.js';
+
+const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function embedHeaders(referer) {
+  let origin = '';
+  try {
+    origin = new URL(referer).origin;
+  } catch {}
+  return {
+    Referer: referer,
+    'User-Agent': USER_AGENT,
+    ...(origin ? { Origin: origin } : {})
+  };
+}
 
 /**
  * Resolve an embeddable website player URL for VideoPlayer.jsx's built-in iframe mode (isEmbed: true).
@@ -23,16 +38,19 @@ export async function resolveWebEmbedStream({
       .replace(/\{mode\}/gi, encodeURIComponent(audioMode))
       .replace(/\{title\}/gi, encodeURIComponent(String(title || '')));
 
+    const headers = embedHeaders(resolved);
     return {
       success: true,
       isEmbed: true,
+      type: 'embed',
       animeTitle: title,
       episode: ep,
       mode: audioMode,
       serverName: '自訂備用網頁播放器 (Custom Web Embed)',
       streamUrl: resolved,
       proxiedStreamUrl: resolved,
-      subtitles: [],
+      headers,
+      subtitles: normalizeSubtitleTracks({ tracks: [], referer: resolved, headers, source: 'webembed' }),
       proxiedSubtitles: [],
       referer: resolved
     };
@@ -41,16 +59,19 @@ export async function resolveWebEmbedStream({
   // 2. Built-in VidLink Anime Embed (iframe-friendly, supports AniList ID + sub/dub)
   if (anilistId) {
     const vidlinkUrl = `https://vidlink.pro/anime/${encodeURIComponent(String(anilistId))}/${ep}/${audioMode}?primaryColor=e50914&autoplay=true`;
+    const headers = embedHeaders('https://vidlink.pro/');
     return {
       success: true,
       isEmbed: true,
+      type: 'embed',
       animeTitle: title,
       episode: ep,
       mode: audioMode,
       serverName: '備用網頁內嵌播放器 (VidLink Web Embed)',
       streamUrl: vidlinkUrl,
       proxiedStreamUrl: vidlinkUrl,
-      subtitles: [],
+      headers,
+      subtitles: normalizeSubtitleTracks({ tracks: [], referer: 'https://vidlink.pro/', headers, source: 'webembed' }),
       proxiedSubtitles: [],
       referer: 'https://vidlink.pro/'
     };

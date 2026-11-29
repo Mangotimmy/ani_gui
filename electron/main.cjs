@@ -1,114 +1,1075 @@
 // electron/main.cjs - Electron Main Process for AniFlix Desktop
-const { app, BrowserWindow, shell, session, Menu, MenuItem, Notification, ipcMain } = require('electron');
-const path = require('path');
-const http = require('http');
-
-const fs = require('fs');
-
-// Read saved user settings to apply optimal GPU acceleration & Super Resolution flags
-let appSettings = {
-  gpuProfile: 'igpu',
-  enableUpscale: false,
-  uiScale: 1.0
-};
-
+//
+// Startup order is deliberate:
+//   1. v8-compile-cache, so every CJS module below reuses cached bytecode on a cold start.
+//   2. app.setName() / setAppUserModelId(), BEFORE any userData lookup, so settings.json and
+//      the code cache resolve to the same folder Electron itself uses.
+//   3. settings.json (userData, merged with shared/settings.defaults.cjs - the single source
+//      of truth shared with the Express backend).
+//   4. Chromium command-line switches (GPU / heap / disk cache) - before app.whenReady().
+//   5. Backend utility process + window.
+//
+// The Express backend is NOT imported here anymore. It runs in
+// electron/workers/backendWorker.cjs via utilityProcess.fork(), so heavy SQLite / proxy /
+// download work never blocks the UI thread.
 try {
-  const userDataDir = app.getPath('userData');
-  process.env.ANIFLIX_USER_DATA = userDataDir;
-  // All server-side persistence (SQLite DB, user profiles, media/subtitle cache) must live
-  // in the writable userData folder. Without this the packaged app resolved paths against
-  // the install directory / read-only asar, so user sync failed and every replay missed
-  // the cache.
-  if (!process.env.ANIFLIX_DATA_DIR) {
-    process.env.ANIFLIX_DATA_DIR = userDataDir;
-  }
-  const settingsPath = path.join(userDataDir, 'settings.json');
-  const fallbackPath = path.join(__dirname, '..', 'server', 'data', 'settings.json');
-
-  if (fs.existsSync(settingsPath)) {
-    const raw = fs.readFileSync(settingsPath, 'utf8');
-    appSettings = { ...appSettings, ...JSON.parse(raw) };
-  } else if (fs.existsSync(fallbackPath)) {
-    const raw = fs.readFileSync(fallbackPath, 'utf8');
-    appSettings = { ...appSettings, ...JSON.parse(raw) };
-  }
-} catch (e) {
-  console.warn('Could not read settings.json in main process:', e.message);
+  // Optional dependency: when node_modules is pruned the app must still boot.
+  require('v8-compile-cache');
+} catch {
+  // v8-compile-cache unavailable - normal V8 compilation still works.
 }
 
-// Configure GPU Acceleration Flags
-if (appSettings.gpuProfile === 'software') {
-  // Pure CPU Compatibility Mode
-  app.commandLine.appendSwitch('disable-gpu');
-  app.commandLine.appendSwitch('disable-gpu-compositing');
-} else {
-  // Hardware Acceleration (Intel QuickSync / Direct3D 11)
-  app.commandLine.appendSwitch('ignore-gpu-blocklist');
-  app.commandLine.appendSwitch('enable-gpu-rasterization');
-  app.commandLine.appendSwitch('enable-accelerated-video-decode');
-  // DirectComposition overlays pass decoded video frames straight to DWM overlay planes without 3D shaders
-  app.commandLine.appendSwitch('enable-direct-composition-video-overlays');
-
-  const enabledFeatures = ['PlatformHEVCDecoderSupport'];
-  const disabledFeatures = [];
-
-  // If Upscaling is disabled (recommended for iGPUs like Intel Iris Xe / Arc to prevent 98% 3D spike):
-  if (!appSettings.enableUpscale) {
-    disabledFeatures.push('IntelVpSuperResolution', 'IntelVideoSuperResolution', 'VpSuperResolution');
-  }
-
-  if (enabledFeatures.length > 0) {
-    app.commandLine.appendSwitch('enable-features', enabledFeatures.join(','));
-  }
-  if (disabledFeatures.length > 0) {
-    app.commandLine.appendSwitch('disable-features', disabledFeatures.join(','));
-  }
-}
-
-// Ensure Scoop shims are in PATH dynamically so yt-dlp, aria2c, and mpv work seamlessly
+const {
+  app,
+  BrowserWindow,
+  shell,
+  session,
+  Menu,
+  MenuItem,
+  Notification,
+  ipcMain,
+  Tray,
+  nativeImage,
+  dialog,
+  utilityProcess
+} = require('electron');
+const path = require('path');
+const fs = require('fs');
+const http = require('http');
+const https = require('https');
 const os = require('os');
-const scoopShims = path.join(os.homedir(), 'scoop', 'shims');
-if (fs.existsSync(scoopShims)) {
-  process.env.PATH = `${scoopShims};${process.env.PATH}`;
-}
 
-// Windows uses the AppUserModelID for taskbar grouping and toast attribution.
-// Without it the window groups under "Electron" and toasts may be silently dropped.
 const APP_ID = 'com.aniflix.desktop';
+const PORT = 3001;
+const BACKEND_START_TIMEOUT_MS = 15000;
+const RESPAWN_WINDOW_MS = 60000;
+const RESPAWN_MAX_ATTEMPTS = 5;
+const DISK_CACHE_SIZE_BYTES = 524288000; // 500 MB HTTP/disk cache for artwork + segments
+const WORKER_SERVICE_NAME = 'AniflixBackend';
+
+// --- App identity (must run before any userData lookup) ---------------------------
+// Windows uses the AppUserModelID for taskbar grouping and toast attribution. Without it
+// the window groups under "Electron" and toasts may be silently dropped.
 app.setName('AniFlix');
 if (process.platform === 'win32') {
   app.setAppUserModelId(APP_ID);
 }
 
-const PORT = 3001;
-let mainWindow = null;
+// --- Single instance ---------------------------------------------------------------
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+}
 
-// UI Zoom Scale persistence helper
+// --- Shared settings defaults ------------------------------------------------------
+let sharedSettings = null;
+try {
+  sharedSettings = require('../shared/settings.defaults.cjs');
+} catch (err) {
+  console.warn('Could not load shared/settings.defaults.cjs (using built-in fallbacks):', err.message);
+}
+
+// Minimal mirror of shared/settings.defaults.cjs so a missing shared/ module cannot brick
+// startup. The real file always wins when present.
+const FALLBACK_DEFAULT_SETTINGS = {
+  autoLaunchAtLogin: false,
+  startMinimizedToTray: false,
+  fastStartupPreload: true,
+  closeButtonAction: 'tray',
+  hardwareVideoDecode: true,
+  gpuRasterization: true,
+  maxV8HeapMB: '512',
+  workerThreadPoolSize: 'auto',
+  enableFsrUpscaling: false,
+  posterCacheLimitMB: 500,
+  metadataCacheTtlHours: 6,
+  clearCacheOnExit: false,
+  customCacheDirectory: '',
+  proxyMode: 'system',
+  customProxyUrl: '',
+  customUserAgent: '',
+  enableDohDns: true
+};
+
+const DEFAULT_APP_SETTINGS = (sharedSettings && sharedSettings.DEFAULT_APP_SETTINGS)
+  ? sharedSettings.DEFAULT_APP_SETTINGS
+  : FALLBACK_DEFAULT_SETTINGS;
+const RESTART_REQUIRED_KEYS = (sharedSettings && sharedSettings.RESTART_REQUIRED_KEYS) || [];
+const LEGACY_DEFAULTS = (sharedSettings && sharedSettings.LEGACY_DEFAULTS) || {
+  gpuProfile: 'igpu',
+  enableUpscale: false,
+  uiScale: 1.0
+};
+const sanitizeAppSettings = (sharedSettings && sharedSettings.sanitizeAppSettings) || (patch => ({ ...(patch || {}) }));
+const mergeWithDefaults = (sharedSettings && sharedSettings.mergeWithDefaults)
+  || (saved => ({ ...DEFAULT_APP_SETTINGS, ...(saved || {}) }));
+
+// --- Settings paths -----------------------------------------------------------------
+let cachedUserDataDir = null;
+
+function getUserDataDir() {
+  if (cachedUserDataDir) return cachedUserDataDir;
+  try {
+    cachedUserDataDir = app.getPath('userData');
+  } catch (err) {
+    console.warn('Could not resolve Electron userData path:', err.message);
+    cachedUserDataDir = path.join(os.homedir(), '.aniflix');
+  }
+  return cachedUserDataDir;
+}
+
+// All server-side persistence (SQLite DB, profiles, media/subtitle cache) must live in the
+// writable userData folder. Without this the packaged app resolved paths against the install
+// directory / read-only asar, so user sync failed and every replay missed the cache.
+process.env.ANIFLIX_USER_DATA = getUserDataDir();
+if (!process.env.ANIFLIX_DATA_DIR) {
+  process.env.ANIFLIX_DATA_DIR = getUserDataDir();
+}
+
+function getSettingsPath() {
+  return path.join(getUserDataDir(), 'settings.json');
+}
+
+function readSettingsFile() {
+  try {
+    const settingsPath = getSettingsPath();
+    if (!fs.existsSync(settingsPath)) return {};
+    const raw = fs.readFileSync(settingsPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    return {};
+  } catch (err) {
+    console.warn('Could not read settings.json in main process:', err.message);
+    return {};
+  }
+}
+
+function writeSettingsFile(data) {
+  const settingsPath = getSettingsPath();
+  try {
+    fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
+    // Write-then-rename keeps settings.json intact if the process dies mid-write.
+    const tmpPath = `${settingsPath}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+    fs.renameSync(tmpPath, settingsPath);
+    return true;
+  } catch (err) {
+    console.warn('Could not write settings.json in main process:', err.message);
+    return false;
+  }
+}
+
+// electron-store is preferred (atomic writes + change events) but it is CJS-only until v8,
+// so v7 is pinned. Everything is guarded: a missing/incompatible module degrades to the
+// plain JSON helpers above instead of crashing the app.
+let settingsStore = null;
+try {
+  const ElectronStore = require('electron-store');
+  settingsStore = new ElectronStore({
+    name: 'settings',
+    cwd: getUserDataDir(),
+    clearInvalidConfig: true
+  });
+} catch (err) {
+  console.warn('electron-store unavailable, using JSON settings fallback:', err.message);
+  settingsStore = null;
+}
+
+function readRawSettings() {
+  // Always read the file first: the backend worker shares this same settings.json and writes
+  // legacy keys (gpuProfile / uiScale / downloadDir ...) that electron-store's in-memory
+  // snapshot would not see.
+  const fromDisk = readSettingsFile();
+  if (Object.keys(fromDisk).length > 0) return fromDisk;
+  if (settingsStore) {
+    try {
+      const fromStore = settingsStore.store;
+      if (fromStore && typeof fromStore === 'object') return fromStore;
+    } catch {
+      // fall through to the empty object
+    }
+  }
+  return fromDisk;
+}
+
+function writeRawSettings(next) {
+  if (settingsStore) {
+    try {
+      settingsStore.store = next;
+      // Verify the write landed: assigning `.store` is a no-op when the getter has no
+      // setter (older/newer electron-store builds), which must not look like success.
+      // Comparing keys AND values also catches removals (settings:reset).
+      const written = readSettingsFile();
+      const writtenKeys = Object.keys(written);
+      const nextKeys = Object.keys(next);
+      const complete = writtenKeys.length === nextKeys.length
+        && nextKeys.every(key => JSON.stringify(written[key]) === JSON.stringify(next[key]));
+      if (complete) return true;
+    } catch (err) {
+      console.warn('electron-store write failed, falling back to JSON:', err.message);
+    }
+  }
+  return writeSettingsFile(next);
+}
+
+let rawSettings = readSettingsFile();
+let appSettings = mergeWithDefaults(rawSettings);
+// Legacy (pre-refactor) keys still live in settings.json: gpuProfile / uiScale / enableUpscale
+// are still consumed by the backend and by zoom persistence, so keep them readable.
+let legacySettings = { ...LEGACY_DEFAULTS, ...rawSettings };
+
+// --- Chromium switches (must be applied before app.whenReady()) --------------------
+function configureCommandLine() {
+  const legacyGpuProfile = String(legacySettings.gpuProfile || 'igpu');
+
+  if (legacyGpuProfile === 'software') {
+    // Pure CPU compatibility mode.
+    app.commandLine.appendSwitch('disable-gpu');
+    app.commandLine.appendSwitch('disable-gpu-compositing');
+  } else {
+    if (appSettings.gpuRasterization) {
+      app.commandLine.appendSwitch('enable-gpu-rasterization');
+    } else {
+      app.commandLine.appendSwitch('disable-gpu-rasterization');
+    }
+    app.commandLine.appendSwitch('enable-zero-copy');
+    app.commandLine.appendSwitch('ignore-gpu-blocklist');
+    // DirectComposition overlays pass decoded video frames straight to DWM overlay planes
+    // without 3D shaders (Windows only).
+    if (process.platform === 'win32') {
+      app.commandLine.appendSwitch('enable-direct-composition-video-overlays');
+    }
+
+    const enabledFeatures = ['VaapiVideoDecoder'];
+    if (appSettings.hardwareVideoDecode) {
+      enabledFeatures.push('PlatformHEVCDecoderSupport');
+    } else {
+      app.commandLine.appendSwitch('disable-accelerated-video-decode');
+    }
+    app.commandLine.appendSwitch('enable-features', enabledFeatures.join(','));
+
+    // Intel VpSuperResolution spikes the iGPU 3D engine; only leave it available when the
+    // FSR-style upscaling path is actually enabled.
+    const upscalingEnabled = Boolean(appSettings.enableFsrUpscaling || legacySettings.enableUpscale);
+    if (!upscalingEnabled) {
+      app.commandLine.appendSwitch(
+        'disable-features',
+        ['IntelVpSuperResolution', 'IntelVideoSuperResolution', 'VpSuperResolution'].join(',')
+      );
+    }
+  }
+
+  const heapMb = Number(appSettings.maxV8HeapMB);
+  if (Number.isFinite(heapMb) && heapMb > 0) {
+    app.commandLine.appendSwitch('js-flags', `--max-old-space-size=${Math.round(heapMb)}`);
+  }
+
+  app.commandLine.appendSwitch('disk-cache-size', String(DISK_CACHE_SIZE_BYTES));
+}
+
+configureCommandLine();
+
+// Ensure Scoop shims are in PATH dynamically so yt-dlp, aria2c, and mpv work seamlessly.
+const scoopShims = path.join(os.homedir(), 'scoop', 'shims');
+if (fs.existsSync(scoopShims)) {
+  process.env.PATH = `${scoopShims};${process.env.PATH}`;
+}
+
+// --- Process state ------------------------------------------------------------------
+let mainWindow = null;
+let tray = null;
+let isQuitting = false;
+let quitCacheCleared = false;
+let backendProcess = null;
+let respawnTimer = null;
+let respawnTimes = [];
+let backendStatus = {
+  state: 'idle',
+  message: '',
+  attempt: 0,
+  pid: null,
+  updatedAt: Date.now()
+};
+let backendStartPromise = null;
+let windowShownOnce = false;
+let pendingWindowShow = false;
+
+// Worker RPC bookkeeping (main -> worker calls).
+let nextWorkerRpcId = 1;
+const pendingWorkerRpc = new Map();
+
+// execArgv: never forward a debugger port to the backend utility process.
+const WORKER_EXEC_ARGV = process.execArgv.filter(
+  arg => !/^--(inspect|inspect-brk|remote-debugging-port)/.test(arg)
+);
+
+// --- Small shared helpers -----------------------------------------------------------
+function sendToRenderer(channel, payload) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  try {
+    mainWindow.webContents.send(channel, payload);
+    return true;
+  } catch (err) {
+    console.warn(`Could not send ${channel} to renderer:`, err.message);
+    return false;
+  }
+}
+
+function findIcon(relativeCandidates) {
+  for (const relativeParts of relativeCandidates) {
+    const candidate = path.join(__dirname, '..', ...relativeParts);
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return null;
+}
+
+function resolveWindowIcon() {
+  if (process.platform === 'win32') {
+    return findIcon([['build', 'icon.ico'], ['build', 'icon.png'], ['dist', 'icon.png'], ['public', 'favicon.ico']]);
+  }
+  return findIcon([['build', 'icon.png'], ['dist', 'icon.png'], ['public', 'icon.png']]);
+}
+
+function resolveNotificationIcon() {
+  return findIcon([['build', 'icon.png'], ['dist', 'icon.png'], ['public', 'icon.png'], ['public', 'favicon.ico']]);
+}
+
+function resolveTrayIcon() {
+  // Required order: built SPA assets -> public -> legacy build folder.
+  return findIcon([['dist', 'icon.png'], ['public', 'icon.png'], ['build', 'icon.png']]);
+}
+
+function getTargetUrl() {
+  return process.env.ANIFLIX_SERVER_URL || `http://localhost:${PORT}`;
+}
+
+// Check if the local backend is answering HTTP requests.
+function checkServerRunning(port) {
+  return new Promise((resolve) => {
+    const req = http.get(`http://localhost:${port}/api/settings`, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.setTimeout(800, () => {
+      req.destroy();
+      resolve(false);
+    });
+  });
+}
+
+function waitForPort(port, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const tick = async () => {
+      if (isQuitting) return resolve(false);
+      if (await checkServerRunning(port)) return resolve(true);
+      if (Date.now() >= deadline) return resolve(false);
+      setTimeout(tick, 250);
+    };
+    tick();
+  });
+}
+
+function requestCacheClear(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    let target;
+    try {
+      target = new URL(getTargetUrl());
+    } catch {
+      return resolve(false);
+    }
+    if (target.protocol !== 'http:' && target.protocol !== 'https:') return resolve(false);
+
+    const body = JSON.stringify({ type: 'all' });
+    const transport = target.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    const req = transport.request(
+      {
+        protocol: target.protocol,
+        hostname: target.hostname,
+        port: target.port || (target.protocol === 'https:' ? 443 : 80),
+        path: '/api/cache/clear',
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body)
+        },
+        timeout: timeoutMs
+      },
+      (res) => {
+        res.resume();
+        res.on('end', () => finish(true));
+        res.on('error', () => finish(false));
+      }
+    );
+    req.on('error', () => finish(false));
+    req.on('timeout', () => {
+      req.destroy();
+      finish(false);
+    });
+    req.end(body);
+  });
+}
+
+// --- Backend worker (utility process) ------------------------------------------------
+function resolveWorkerPath() {
+  const rawPath = path.join(__dirname, 'workers', 'backendWorker.cjs');
+  // Packaged builds keep server/ + electron/workers/ outside the asar archive so child
+  // processes can actually load them.
+  const unpackedPath = rawPath.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2');
+  if (unpackedPath !== rawPath && fs.existsSync(unpackedPath)) return unpackedPath;
+  return rawPath;
+}
+
+function resolveThreadPoolSize() {
+  const configured = String(appSettings.workerThreadPoolSize || 'auto');
+  if (configured === 'auto') {
+    return Math.max(1, Math.min(4, (os.cpus() || []).length - 1));
+  }
+  const numeric = Math.floor(Number(configured));
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : 1;
+}
+
+function buildWorkerEnv() {
+  const env = { ...process.env };
+  const userDataDir = getUserDataDir();
+
+  env.ANIFLIX_USER_DATA = userDataDir;
+  env.ANIFLIX_DATA_DIR = userDataDir;
+  env.PORT = String(PORT);
+  env.UV_THREADPOOL_SIZE = String(resolveThreadPoolSize());
+
+  const imageCacheBytes = Math.round(Number(appSettings.posterCacheLimitMB || 500) * 1024 * 1024);
+  if (Number.isFinite(imageCacheBytes) && imageCacheBytes > 0) {
+    env.ANIFLIX_IMAGE_CACHE_BYTES = String(imageCacheBytes);
+  }
+
+  if (appSettings.customCacheDirectory) {
+    env.ANIFLIX_CACHE_DIR = appSettings.customCacheDirectory;
+  } else {
+    delete env.ANIFLIX_CACHE_DIR;
+  }
+
+  const ttlHours = Number(appSettings.metadataCacheTtlHours);
+  env.ANIFLIX_METADATA_TTL_HOURS = String(Number.isFinite(ttlHours) ? ttlHours : 6);
+  env.ANIFLIX_ENABLE_DOH = appSettings.enableDohDns === false ? 'false' : 'true';
+
+  if (appSettings.proxyMode === 'custom' && appSettings.customProxyUrl) {
+    env.ANIFLIX_PROXY_URL = appSettings.customProxyUrl;
+  } else {
+    delete env.ANIFLIX_PROXY_URL;
+  }
+
+  if (appSettings.customUserAgent) {
+    env.ANIFLIX_USER_AGENT = appSettings.customUserAgent;
+  } else {
+    delete env.ANIFLIX_USER_AGENT;
+  }
+
+  return env;
+}
+
+function setBackendStatus(state, message = '', extra = {}) {
+  backendStatus = {
+    state,
+    message: String(message || ''),
+    attempt: extra.attempt !== undefined ? extra.attempt : backendStatus.attempt,
+    pid: extra.pid !== undefined ? extra.pid : backendStatus.pid,
+    updatedAt: Date.now()
+  };
+  if (state === 'error') {
+    console.error(`[backend] ${state}${message ? `: ${message}` : ''}`);
+  } else {
+    console.log(`[backend] ${state}${message ? `: ${message}` : ''}`);
+  }
+  sendToRenderer('backend:status', backendStatus);
+
+  if (state === 'ready') {
+    if (pendingWindowShow) {
+      pendingWindowShow = false;
+      revealMainWindow();
+    }
+  }
+}
+
+function getBackendStatus() {
+  return { ...backendStatus };
+}
+
+function postToWorker(message) {
+  const child = backendProcess;
+  if (!child) return false;
+  try {
+    child.postMessage(message);
+    return true;
+  } catch (err) {
+    console.warn('Could not post message to backend worker:', err.message);
+    return false;
+  }
+}
+
+function callWorker(method, params, timeoutMs = 8000) {
+  const child = backendProcess;
+  if (!child) return Promise.reject(new Error('Backend worker is not running'));
+
+  const id = nextWorkerRpcId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingWorkerRpc.delete(id);
+      reject(new Error(`Worker RPC '${method}' timed out`));
+    }, timeoutMs);
+
+    pendingWorkerRpc.set(id, { resolve, reject, timer });
+
+    try {
+      child.postMessage({ type: 'rpc:request', id, method, params: params || {} });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingWorkerRpc.delete(id);
+      reject(err);
+    }
+  });
+}
+
+function resolveWorkerRpcResponse(message) {
+  const pending = pendingWorkerRpc.get(message.id);
+  if (!pending) return;
+  pendingWorkerRpc.delete(message.id);
+  clearTimeout(pending.timer);
+  if (message.error) {
+    pending.reject(new Error(String(message.error)));
+  } else {
+    pending.resolve(message.result);
+  }
+}
+
+async function handleWorkerRpcRequest(message) {
+  const id = message.id;
+  const params = message.params || {};
+  try {
+    let result = null;
+    if (message.method === 'selectFolder') {
+      result = await selectFolder(params.defaultPath);
+    } else if (message.method === 'openDevTools') {
+      result = openDevTools();
+    } else {
+      throw new Error(`Unknown RPC method: ${message.method}`);
+    }
+    postToWorker({ type: 'rpc:response', id, result });
+  } catch (err) {
+    postToWorker({ type: 'rpc:response', id, error: err && err.message ? err.message : String(err) });
+  }
+}
+
+function handleWorkerMessage(child, message) {
+  if (!message || typeof message !== 'object') return;
+
+  switch (message.type) {
+    case 'ready':
+      setBackendStatus('ready', 'Backend worker is ready', {
+        pid: message.pid || child.pid || backendStatus.pid,
+        attempt: 0
+      });
+      break;
+    case 'fatal':
+      setBackendStatus('error', String(message.error || 'Backend worker crashed'));
+      break;
+    case 'log':
+      console.log(`[backend] ${message.message}`);
+      break;
+    case 'rpc:request':
+      void handleWorkerRpcRequest(message);
+      break;
+    case 'rpc:response':
+      resolveWorkerRpcResponse(message);
+      break;
+    default:
+      break;
+  }
+}
+
+function scheduleRespawn(reason) {
+  if (isQuitting) return;
+
+  const now = Date.now();
+  respawnTimes = respawnTimes.filter(timestamp => now - timestamp < RESPAWN_WINDOW_MS);
+
+  if (respawnTimes.length >= RESPAWN_MAX_ATTEMPTS) {
+    setBackendStatus(
+      'error',
+      `Backend exited repeatedly (${reason}); giving up after ${RESPAWN_MAX_ATTEMPTS} restarts in ${RESPAWN_WINDOW_MS / 1000}s.`
+    );
+    return;
+  }
+
+  respawnTimes.push(now);
+  const attempt = respawnTimes.length;
+  const delay = Math.min(5000, 1000 * attempt);
+
+  setBackendStatus(
+    'restarting',
+    `Backend exited (${reason}); restarting in ${delay}ms (attempt ${attempt}/${RESPAWN_MAX_ATTEMPTS}).`,
+    { attempt }
+  );
+
+  if (respawnTimer) clearTimeout(respawnTimer);
+  respawnTimer = setTimeout(() => {
+    respawnTimer = null;
+    spawnBackendWorker();
+  }, delay);
+}
+
+function handleWorkerExit(child, code) {
+  if (backendProcess === child) backendProcess = null;
+
+  pendingWorkerRpc.forEach((pending) => {
+    clearTimeout(pending.timer);
+    pending.reject(new Error('Backend worker exited'));
+  });
+  pendingWorkerRpc.clear();
+
+  if (isQuitting) return;
+
+  const reason = `exit code ${code}`;
+  setBackendStatus('error', `Backend worker stopped unexpectedly (${reason}).`, { pid: null });
+  scheduleRespawn(reason);
+}
+
+function spawnBackendWorker() {
+  if (isQuitting || backendProcess) return backendProcess;
+
+  const workerPath = resolveWorkerPath();
+  if (!fs.existsSync(workerPath)) {
+    setBackendStatus('error', `Backend worker not found at ${workerPath}`);
+    return null;
+  }
+
+  setBackendStatus('starting', 'Starting backend worker...');
+
+  let child;
+  try {
+    child = utilityProcess.fork(workerPath, [], {
+      env: buildWorkerEnv(),
+      execArgv: WORKER_EXEC_ARGV,
+      stdio: 'pipe',
+      serviceName: WORKER_SERVICE_NAME
+    });
+  } catch (err) {
+    setBackendStatus('error', `Could not fork backend worker: ${err.message}`);
+    scheduleRespawn('fork failed');
+    return null;
+  }
+
+  backendProcess = child;
+  setBackendStatus('starting', 'Backend worker spawned.', { pid: child.pid || null });
+
+  if (child.stdout) {
+    child.stdout.on('data', (chunk) => process.stdout.write(`[backend] ${chunk}`));
+  }
+  if (child.stderr) {
+    child.stderr.on('data', (chunk) => process.stderr.write(`[backend] ${chunk}`));
+  }
+
+  child.on('message', (message) => handleWorkerMessage(child, message));
+  child.on('exit', (code) => handleWorkerExit(child, code));
+
+  return child;
+}
+
+function killBackendWorker() {
+  if (respawnTimer) {
+    clearTimeout(respawnTimer);
+    respawnTimer = null;
+  }
+
+  const child = backendProcess;
+  backendProcess = null;
+
+  pendingWorkerRpc.forEach((pending) => {
+    clearTimeout(pending.timer);
+    pending.reject(new Error('Backend worker is shutting down'));
+  });
+  pendingWorkerRpc.clear();
+
+  if (!child) return;
+
+  // Ask nicely first, then kill whatever is still alive.
+  try {
+    child.postMessage({ type: 'rpc:request', id: 0, method: 'shutdown', params: {} });
+  } catch {
+    // worker already gone
+  }
+  setTimeout(() => {
+    try {
+      child.kill();
+    } catch {
+      // already dead
+    }
+  }, 300);
+}
+
+async function startBackend() {
+  if (backendStartPromise) return backendStartPromise;
+
+  backendStartPromise = (async () => {
+    if (process.env.ANIFLIX_SERVER_URL) {
+      setBackendStatus('ready', `Using remote backend: ${process.env.ANIFLIX_SERVER_URL}`);
+      return true;
+    }
+
+    if (await checkServerRunning(PORT)) {
+      setBackendStatus('ready', `Reusing backend already listening on port ${PORT}.`);
+      return true;
+    }
+
+    spawnBackendWorker();
+
+    const ready = await waitForPort(PORT, BACKEND_START_TIMEOUT_MS);
+    if (ready) {
+      setBackendStatus('ready', `Backend answered on port ${PORT}.`, { pid: backendProcess ? backendProcess.pid : null });
+      // Best-effort health probe: a wedged worker still serving HTTP is surfaced in logs.
+      callWorker('ping', {}, 2000).catch(() => {});
+      return true;
+    }
+
+    if (!isQuitting) {
+      setBackendStatus('error', `Backend did not answer on port ${PORT} within ${BACKEND_START_TIMEOUT_MS / 1000}s.`);
+    }
+    return false;
+  })();
+
+  return backendStartPromise;
+}
+
+// --- Window helpers -----------------------------------------------------------------
+function openDevTools() {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  mainWindow.webContents.toggleDevTools();
+  return true;
+}
+
+async function selectFolder(defaultPath) {
+  const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+  const options = {
+    title: '選擇下載目的地目錄 (Select Download Directory)',
+    defaultPath: defaultPath || app.getPath('downloads'),
+    properties: ['openDirectory', 'createDirectory']
+  };
+  try {
+    const result = win
+      ? await dialog.showOpenDialog(win, options)
+      : await dialog.showOpenDialog(options);
+    if (!result.canceled && result.filePaths && result.filePaths.length > 0) {
+      return result.filePaths[0];
+    }
+  } catch (err) {
+    console.warn('Native folder picker failed:', err.message);
+  }
+  return null;
+}
+
+// Backend code (running in the worker) asks the main process for GUI work through RPC, but
+// these globals also stay available for tooling that inspects the main process directly.
+global.__openDevTools = () => openDevTools();
+global.__selectFolder = (defaultPath) => selectFolder(defaultPath);
+
+function showMainWindow() {
+  if (!app.isReady()) return;
+
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow({ startHidden: false });
+    return;
+  }
+
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  windowShownOnce = true;
+  sendToRenderer('desktop:window-shown');
+}
+
+function revealMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed() || windowShownOnce) return;
+  windowShownOnce = true;
+  mainWindow.show();
+  mainWindow.focus();
+  sendToRenderer('desktop:window-shown');
+}
+
+function applyUiScale(win) {
+  const scale = Number(legacySettings.uiScale);
+  if (!Number.isFinite(scale) || scale <= 0) return;
+  try {
+    win.webContents.setZoomFactor(scale);
+  } catch {
+    // window not ready yet
+  }
+}
+
+function attachLoadRetry(win, targetUrl, maxAttempts = 120) {
+  let attempts = 0;
+  let retryTimer = null;
+
+  const load = () => {
+    if (!win || win.isDestroyed()) return;
+    // Failures are handled by did-fail-load, which schedules the next attempt.
+    win.loadURL(targetUrl).catch(() => {});
+  };
+
+  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    if (!isMainFrame) return;
+    if (errorCode === -3) return; // ERR_ABORTED: the navigation was superseded, not broken.
+    if (isQuitting || win.isDestroyed()) return;
+
+    if (attempts >= maxAttempts) {
+      console.error(`[window] Giving up loading ${targetUrl} after ${attempts} attempts: ${errorDescription}`);
+      return;
+    }
+    attempts += 1;
+
+    if (retryTimer) return;
+    // The worker takes a moment to bind port 3001 on a cold start; poll it before reloading.
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      load();
+    }, 500);
+  });
+
+  win.webContents.on('did-finish-load', () => {
+    attempts = 0;
+  });
+
+  load();
+}
+
+// --- Tray + auto launch -------------------------------------------------------------
+function applyAutoLaunch(enabled) {
+  if (!(app.isPackaged && process.platform === 'win32')) return;
+  try {
+    app.setLoginItemSettings({
+      openAtLogin: Boolean(enabled),
+      path: app.getPath('exe'),
+      args: ['--autostart']
+    });
+  } catch (err) {
+    console.warn('Failed to update auto-launch login item:', err.message);
+  }
+}
+
+function settingsResponse(settings, options = {}) {
+  return {
+    success: true,
+    persisted: options.persisted !== false,
+    settings,
+    // Flat mirror of the same keys: renderers can read either `res.settings.x` or `res.x`.
+    ...settings,
+    changed: options.changed || [],
+    restartRequired: options.restartRequired || [],
+    restartRequiredKeys: RESTART_REQUIRED_KEYS
+  };
+}
+
+function getSettingsSnapshot() {
+  return mergeWithDefaults(readRawSettings());
+}
+
+function broadcastSettingsChanged(options = {}) {
+  const payload = settingsResponse(getSettingsSnapshot(), options);
+  sendToRenderer('settings:changed', payload);
+  return payload;
+}
+
+function applySettingsPatch(patch) {
+  const clean = sanitizeAppSettings(patch || {});
+  const changed = Object.keys(clean);
+
+  if (changed.length === 0) {
+    return {
+      settings: getSettingsSnapshot(),
+      changed: [],
+      restartRequired: [],
+      persisted: true
+    };
+  }
+
+  // Merge into the on-disk object (not just the managed keys) so legacy values written by
+  // the backend worker survive.
+  const currentRaw = readRawSettings();
+  const nextRaw = { ...currentRaw, ...clean };
+  const persisted = writeRawSettings(nextRaw);
+
+  appSettings = mergeWithDefaults({ ...appSettings, ...clean });
+  legacySettings = { ...legacySettings, ...clean };
+
+  if (changed.includes('autoLaunchAtLogin')) {
+    applyAutoLaunch(appSettings.autoLaunchAtLogin);
+  }
+  if (tray) updateTrayMenu();
+
+  return {
+    settings: getSettingsSnapshot(),
+    changed,
+    restartRequired: changed.filter(key => RESTART_REQUIRED_KEYS.includes(key)),
+    persisted
+  };
+}
+
+function resetSettings(keys) {
+  const currentRaw = readRawSettings();
+  const requested = typeof keys === 'string' ? [keys] : keys;
+  const managedReset = Array.isArray(requested) && requested.length > 0
+    ? requested.filter(key => Object.prototype.hasOwnProperty.call(DEFAULT_APP_SETTINGS, key))
+    : Object.keys(DEFAULT_APP_SETTINGS);
+
+  for (const key of managedReset) {
+    delete currentRaw[key];
+  }
+
+  const persisted = writeRawSettings(currentRaw);
+  appSettings = mergeWithDefaults(currentRaw);
+  legacySettings = { ...LEGACY_DEFAULTS, ...currentRaw };
+
+  applyAutoLaunch(appSettings.autoLaunchAtLogin);
+  if (tray) updateTrayMenu();
+
+  return {
+    settings: getSettingsSnapshot(),
+    changed: managedReset,
+    restartRequired: managedReset.filter(key => RESTART_REQUIRED_KEYS.includes(key)),
+    persisted
+  };
+}
+
+function setAutoLaunch(enabled, options = {}) {
+  const value = Boolean(enabled);
+
+  applyAutoLaunch(value);
+  appSettings.autoLaunchAtLogin = value;
+
+  if (options.persist) {
+    const currentRaw = readRawSettings();
+    writeRawSettings({ ...currentRaw, autoLaunchAtLogin: value });
+  }
+  if (tray) updateTrayMenu();
+
+  if (options.broadcast) {
+    broadcastSettingsChanged({ changed: ['autoLaunchAtLogin'] });
+  }
+
+  return value;
+}
+
+function updateTrayMenu() {
+  if (!tray) return;
+
+  const menu = Menu.buildFromTemplate([
+    {
+      label: '顯示主視窗 (Show AniFlix)',
+      click: () => showMainWindow()
+    },
+    { type: 'separator' },
+    {
+      label: '播放 / 暫停 (Play / Pause)',
+      click: () => sendToRenderer('desktop:tray-action', 'play-pause')
+    },
+    {
+      label: '下載管理 (Downloads)',
+      click: () => {
+        showMainWindow();
+        sendToRenderer('desktop:tray-action', 'downloads');
+      }
+    },
+    { type: 'separator' },
+    {
+      label: '開機時自動啟動 (Launch at login)',
+      type: 'checkbox',
+      checked: Boolean(appSettings.autoLaunchAtLogin),
+      click: (item) => setAutoLaunch(item.checked, { persist: true, broadcast: true })
+    },
+    {
+      label: '背景執行中 (Running in background)',
+      enabled: false
+    },
+    { type: 'separator' },
+    {
+      label: '結束 AniFlix (Quit)',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      }
+    }
+  ]);
+
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  if (tray) return tray;
+
+  const iconPath = resolveTrayIcon();
+  let image = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+
+  if (image.isEmpty() && process.platform === 'win32') {
+    // Packaged builds expose the app icon on the executable itself; keep the tray reachable
+    // even when no dist/public/build icon shipped.
+    try {
+      image = nativeImage.createFromPath(process.execPath);
+    } catch {
+      // keep the empty image
+    }
+  }
+  if (!image.isEmpty() && process.platform === 'win32') {
+    image = image.resize({ width: 16, height: 16 });
+  }
+
+  try {
+    tray = new Tray(image);
+  } catch (err) {
+    console.warn('Could not create tray icon:', err.message);
+    tray = null;
+    return null;
+  }
+
+  tray.setToolTip('AniFlix');
+  updateTrayMenu();
+  tray.on('click', () => showMainWindow());
+  tray.on('double-click', () => showMainWindow());
+
+  return tray;
+}
+
 function saveZoomSetting(scale) {
   try {
-    appSettings.uiScale = scale;
-    const userDataDir = process.env.ANIFLIX_USER_DATA || app.getPath('userData');
-    const settingsPath = path.join(userDataDir, 'settings.json');
-    let current = {};
-    if (fs.existsSync(settingsPath)) {
-      try { current = JSON.parse(fs.readFileSync(settingsPath, 'utf8')); } catch {}
+    legacySettings.uiScale = scale;
+    const currentRaw = readRawSettings();
+    currentRaw.uiScale = scale;
+    if (!writeRawSettings(currentRaw)) {
+      throw new Error('settings.json write returned false');
     }
-    current.uiScale = scale;
-    fs.writeFileSync(settingsPath, JSON.stringify(current, null, 2), 'utf8');
   } catch (err) {
     console.warn('Failed to persist uiScale in settings.json:', err.message);
   }
 }
 
-// Native notification IPC (renderer -> main)
+// --- IPC: notifications & zoom (unchanged behaviour) --------------------------------
 ipcMain.handle('desktop:notifications-supported', () => Notification.isSupported());
 
-// UI Scale & Zoom IPC (renderer <-> main)
 ipcMain.handle('desktop:get-zoom-factor', () => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     return mainWindow.webContents.getZoomFactor();
   }
-  return Number(appSettings.uiScale) || 1.0;
+  return Number(legacySettings.uiScale) || 1.0;
 });
 
 ipcMain.handle('desktop:set-zoom-factor', (_event, factor) => {
@@ -125,18 +1086,23 @@ ipcMain.handle('desktop:set-zoom-factor', (_event, factor) => {
 ipcMain.handle('desktop:notify', (_event, payload = {}) => {
   try {
     if (!Notification.isSupported()) return false;
-    const notification = new Notification({
+
+    const notificationOptions = {
       title: String(payload.title || 'AniFlix'),
       body: String(payload.body || ''),
-      icon: payload.icon || path.join(__dirname, '..', 'build', 'icon.png'),
       silent: false
-    });
+    };
+    const iconPath = payload.icon || resolveNotificationIcon();
+    if (iconPath) notificationOptions.icon = iconPath;
+
+    const notification = new Notification(notificationOptions);
 
     notification.on('click', () => {
       if (mainWindow && !mainWindow.isDestroyed()) {
         if (mainWindow.isMinimized()) mainWindow.restore();
         mainWindow.show();
         mainWindow.focus();
+        sendToRenderer('desktop:window-shown');
         mainWindow.webContents.send('desktop:notification-clicked', {
           animeId: payload.animeId || null,
           episode: payload.episode || null
@@ -152,53 +1118,101 @@ ipcMain.handle('desktop:notify', (_event, payload = {}) => {
   }
 });
 
-// Start embedded Express server
-async function startServer() {
-  const isPortOpen = await checkServerRunning(PORT);
-  if (isPortOpen) {
-    console.log(`AniFlix backend already active on port ${PORT}`);
-    return;
-  }
+// --- IPC: settings ------------------------------------------------------------------
+ipcMain.handle('settings:get', () => settingsResponse(getSettingsSnapshot()));
 
-  try {
-    const serverEntry = path.join(__dirname, '..', 'server', 'index.js');
-    const serverUrl = `file://${serverEntry.replace(/\\/g, '/')}`;
-    await import(serverUrl);
-    console.log(`AniFlix backend initialized on port ${PORT}`);
-  } catch (err) {
-    console.error('Failed to import backend server:', err);
-  }
-}
-
-// Check if server is answering HTTP requests
-function checkServerRunning(port) {
-  return new Promise((resolve) => {
-    const req = http.get(`http://localhost:${port}/api/settings`, (res) => {
-      resolve(res.statusCode === 200);
-    });
-    req.on('error', () => resolve(false));
-    req.setTimeout(800, () => {
-      req.destroy();
-      resolve(false);
-    });
+ipcMain.handle('settings:set', (_event, patch) => {
+  const result = applySettingsPatch(patch);
+  const payload = settingsResponse(result.settings, {
+    changed: result.changed,
+    restartRequired: result.restartRequired,
+    persisted: result.persisted
   });
-}
+  sendToRenderer('settings:changed', payload);
+  return payload;
+});
 
-// Wait until server is ready
-async function waitForServer(port, maxAttempts = 30) {
-  for (let i = 0; i < maxAttempts; i++) {
-    const isUp = await checkServerRunning(port);
-    if (isUp) return true;
-    await new Promise(r => setTimeout(r, 200));
+ipcMain.handle('settings:reset', (_event, keys) => {
+  const result = resetSettings(keys);
+  const payload = settingsResponse(result.settings, {
+    changed: result.changed,
+    restartRequired: result.restartRequired,
+    persisted: result.persisted
+  });
+  sendToRenderer('settings:changed', payload);
+  return payload;
+});
+
+// --- IPC: desktop integration -------------------------------------------------------
+ipcMain.handle('desktop:select-folder', (_event, defaultPath) => selectFolder(defaultPath));
+
+ipcMain.handle('desktop:relaunch', () => {
+  isQuitting = true;
+  killBackendWorker();
+  app.relaunch();
+  app.exit(0);
+  return true;
+});
+
+ipcMain.handle('desktop:set-auto-launch', (_event, enabled) => {
+  const value = setAutoLaunch(enabled, { persist: true, broadcast: true });
+  return { success: true, enabled: value };
+});
+
+ipcMain.handle('desktop:get-auto-launch', () => ({
+  success: true,
+  enabled: Boolean(appSettings.autoLaunchAtLogin)
+}));
+
+ipcMain.handle('backend:status', () => getBackendStatus());
+
+// Direct renderer -> utilityProcess channel (the UI normally talks to the worker's HTTP
+// server, but diagnostics/control calls can use the message port without a network hop).
+const BACKEND_RPC_METHODS = new Set(['ping']);
+ipcMain.handle('backend:rpc', async (_event, method, params) => {
+  const name = String(method || '');
+  if (!BACKEND_RPC_METHODS.has(name)) {
+    return { success: false, error: `Unknown backend RPC method: ${name}` };
   }
-  throw new Error(`Server did not respond on port ${port}`);
-}
+  try {
+    const result = await callWorker(name, params || {});
+    return { success: true, result };
+  } catch (err) {
+    return { success: false, error: err && err.message ? err.message : String(err) };
+  }
+});
 
-async function createWindow() {
-  // Windows/Linux accept .ico for crisp title-bar + taskbar rendering; macOS uses .png.
-  const windowIcon = process.platform === 'win32'
-    ? path.join(__dirname, '..', 'build', 'icon.ico')
-    : path.join(__dirname, '..', 'build', 'icon.png');
+// Generic desktop RPC used by the renderer for capability discovery. Allowlisted so the
+// preload bridge can never trigger arbitrary main-process work.
+const DESKTOP_RPC_METHODS = {
+  ping: () => ({ ok: true, timestamp: Date.now(), platform: process.platform }),
+  getBackendStatus: () => getBackendStatus(),
+  getSettings: () => getSettingsSnapshot(),
+  setSettings: (params) => applySettingsPatch((params && params.patch) || params || {}).settings,
+  openDevTools: () => openDevTools(),
+  selectFolder: (params) => selectFolder(params ? params.defaultPath : undefined),
+  getAutoLaunch: () => ({ enabled: Boolean(appSettings.autoLaunchAtLogin) })
+};
+
+ipcMain.handle('desktop:rpc', async (_event, method, params) => {
+  const handler = DESKTOP_RPC_METHODS[String(method || '')];
+  if (!handler) {
+    return { success: false, error: `Unknown desktop RPC method: ${method}` };
+  }
+  try {
+    const result = await handler(params || {});
+    return { success: true, result };
+  } catch (err) {
+    return { success: false, error: err && err.message ? err.message : String(err) };
+  }
+});
+
+// --- Window ---------------------------------------------------------------------------
+function createWindow(options = {}) {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
+
+  const startHidden = Boolean(options.startHidden);
+  const windowIcon = resolveWindowIcon();
 
   mainWindow = new BrowserWindow({
     width: 1366,
@@ -206,7 +1220,7 @@ async function createWindow() {
     minWidth: 1024,
     minHeight: 650,
     title: 'AniFlix',
-    icon: windowIcon,
+    icon: windowIcon || undefined,
     backgroundColor: '#141414',
     show: false, // Show once ready-to-show to prevent white flash
     // Integrated title bar: web content extends into the title bar area, native window
@@ -221,32 +1235,84 @@ async function createWindow() {
           }
         }
       : process.platform === 'darwin'
-      ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 12 } }
-      : {}),
+        ? { titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 14, y: 12 } }
+        : {}),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
+      backgroundThrottling: appSettings.compactRamMode !== false,
       webSecurity: false // allow streaming m3u8 playlists without CORS issues
     }
   });
 
-  mainWindow.setMenuBarVisibility(false);
+  const win = mainWindow;
+  win.setMenuBarVisibility(false);
 
-  // If remote server URL is configured (e.g. NAS Docker Server), load that; otherwise load local server
-  const targetUrl = process.env.ANIFLIX_SERVER_URL || `http://localhost:${PORT}`;
+  const targetUrl = getTargetUrl();
   console.log(`Loading AniFlix interface from: ${targetUrl}`);
-  await mainWindow.loadURL(targetUrl);
 
-  mainWindow.once('ready-to-show', () => {
-    if (appSettings.uiScale && typeof appSettings.uiScale === 'number' && appSettings.uiScale > 0) {
-      mainWindow.webContents.setZoomFactor(appSettings.uiScale);
+  attachLoadRetry(win, targetUrl);
+
+  win.once('ready-to-show', () => {
+    applyUiScale(win);
+    if (startHidden) {
+      // Launched by --autostart / startMinimizedToTray: stay in the tray.
+      return;
     }
-    mainWindow.show();
+    if (backendStatus.state === 'ready') {
+      revealMainWindow();
+    } else {
+      // fastStartupPreload: the worker may still be binding port 3001. Hold the window back
+      // instead of flashing Chromium's network error page, and reveal it when the backend
+      // reports ready (with a safety timeout below).
+      pendingWindowShow = true;
+    }
   });
 
-  // Open external links (like github) in default browser
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+  win.webContents.on('did-finish-load', () => {
+    applyUiScale(win);
+    sendToRenderer('backend:status', getBackendStatus());
+    // ready-to-show fires right after this on a visible launch; only report the hidden state
+    // up front so a normal start does not emit a spurious "window hidden" event.
+    if (startHidden) {
+      sendToRenderer('desktop:window-hidden');
+    } else if (win.isVisible()) {
+      sendToRenderer('desktop:window-shown');
+    }
+  });
+
+  win.on('close', (event) => {
+    if (isQuitting) return;
+    if (appSettings.closeButtonAction === 'tray') {
+      event.preventDefault();
+      win.hide();
+      sendToRenderer('desktop:window-hidden');
+    }
+  });
+
+  win.on('closed', () => {
+    mainWindow = null;
+  });
+
+  // Never leave the user staring at nothing if the backend refuses to come up.
+  if (!startHidden) {
+    const safetyTimer = setTimeout(() => {
+      if (windowShownOnce || win.isDestroyed()) return;
+      pendingWindowShow = false;
+      windowShownOnce = true;
+      try {
+        win.show();
+        win.focus();
+      } catch {
+        // window was destroyed meanwhile
+      }
+    }, 12000);
+    if (safetyTimer.unref) safetyTimer.unref();
+  }
+
+  // Open external links (like github) in default browser.
+  win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http:') || url.startsWith('https:')) {
       if (!url.includes('localhost:')) {
         shell.openExternal(url);
@@ -256,60 +1322,37 @@ async function createWindow() {
     return { action: 'allow' };
   });
 
-  // Handle F12 and Ctrl+Shift+I to toggle DevTools Log Console
-  mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.type === 'keyDown') {
-      if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
-        mainWindow.webContents.toggleDevTools();
+  // Handle F12 and Ctrl+Shift+I to toggle the DevTools Log Console.
+  win.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    if (win.isDestroyed()) return;
+
+    if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
+      win.webContents.toggleDevTools();
+      event.preventDefault();
+      return;
+    }
+
+    // UI scale: Ctrl +/-/0 (the menu bar is hidden, so the shortcuts are wired manually).
+    if ((input.control || input.meta) && !input.alt) {
+      const wc = win.webContents;
+      const current = wc.getZoomFactor();
+      let next = null;
+      if (input.key === '+' || input.key === '=') next = Math.min(2, current + 0.1);
+      else if (input.key === '-' || input.key === '_') next = Math.max(0.6, current - 0.1);
+      else if (input.key === '0') next = 1;
+      if (next !== null) {
+        const factor = Math.round(next * 100) / 100;
+        wc.setZoomFactor(factor);
+        saveZoomSetting(factor);
+        wc.send('desktop:zoom-changed', factor);
         event.preventDefault();
-        return;
-      }
-      // UI scale: Ctrl +/-/0 (menu bar is hidden, so wire the shortcuts manually).
-      if ((input.control || input.meta) && !input.alt) {
-        const wc = mainWindow.webContents;
-        const cur = wc.getZoomFactor();
-        let next = null;
-        if (input.key === '+' || input.key === '=') next = Math.min(2, cur + 0.1);
-        else if (input.key === '-' || input.key === '_') next = Math.max(0.6, cur - 0.1);
-        else if (input.key === '0') next = 1;
-        if (next !== null) {
-          const factor = Math.round(next * 100) / 100;
-          wc.setZoomFactor(factor);
-          saveZoomSetting(factor);
-          wc.send('desktop:zoom-changed', factor);
-          event.preventDefault();
-        }
       }
     }
   });
 
-  // Global helper for backend API to toggle DevTools
-  global.__openDevTools = () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.toggleDevTools();
-      return true;
-    }
-    return false;
-  };
-
-  // Global helper for backend API to open native folder selection dialog
-  global.__selectFolder = async (defaultPath) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      const { dialog } = require('electron');
-      const result = await dialog.showOpenDialog(mainWindow, {
-        title: '選擇下載目的地目錄 (Select Download Directory)',
-        defaultPath: defaultPath || app.getPath('downloads'),
-        properties: ['openDirectory', 'createDirectory']
-      });
-      if (!result.canceled && result.filePaths && result.filePaths.length > 0) {
-        return result.filePaths[0];
-      }
-    }
-    return null;
-  };
-
-  // Native Right-Click Mouse Context Menu (Cut, Copy, Paste, DevTools)
-  mainWindow.webContents.on('context-menu', (event, params) => {
+  // Native right-click context menu (Cut, Copy, Paste, DevTools).
+  win.webContents.on('context-menu', (_event, params) => {
     const menu = new Menu();
     if (params.isEditable) {
       menu.append(new MenuItem({ label: 'Undo', role: 'undo' }));
@@ -329,20 +1372,35 @@ async function createWindow() {
     menu.append(new MenuItem({
       label: '開啟開發人員主控台 (Inspect / DevTools)',
       accelerator: 'F12',
-      click: () => mainWindow.webContents.toggleDevTools()
+      click: () => win.webContents.toggleDevTools()
     }));
 
-    menu.popup({ window: mainWindow });
+    menu.popup({ window: win });
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  return win;
+}
+
+// --- App lifecycle -------------------------------------------------------------------
+if (hasSingleInstanceLock) {
+  app.on('second-instance', () => {
+    // A second launch (shortcut click, installer relaunch) focuses the running app.
+    showMainWindow();
   });
 }
 
 app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
+
   try {
-    // Intercept media headers to guarantee correct Referer on protected anime CDN domains
+    // Keep Chromium's V8 compile cache inside userData so warm starts skip recompilation.
+    try {
+      session.defaultSession.setCodeCachePath(path.join(getUserDataDir(), 'Code Cache'));
+    } catch (err) {
+      console.warn('Could not set the session code cache path:', err.message);
+    }
+
+    // Intercept media headers to guarantee the correct Referer on protected anime CDN domains.
     session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
       const url = details.url.toLowerCase();
       if (url.includes('dramahot.top') || url.includes('drama1.cfd') || url.includes('zokoanime')) {
@@ -352,12 +1410,51 @@ app.whenReady().then(async () => {
       callback({ cancel: false, requestHeaders: details.requestHeaders });
     });
 
-    await startServer();
-    await waitForServer(PORT);
-    await createWindow();
+    applyAutoLaunch(appSettings.autoLaunchAtLogin);
+    createTray();
+
+    const startHidden = process.argv.includes('--autostart') || appSettings.startMinimizedToTray === true;
+    const fastStartup = appSettings.fastStartupPreload !== false;
+
+    const backendReady = startBackend();
+
+    if (fastStartup) {
+      // Load the window immediately; attachLoadRetry keeps retrying until port 3001 answers.
+      createWindow({ startHidden });
+      backendReady.catch((err) => console.error('Backend startup failed:', err));
+    } else {
+      await backendReady;
+      createWindow({ startHidden });
+    }
   } catch (err) {
     console.error('Application failed to initialize:', err);
   }
+});
+
+app.on('activate', () => {
+  if (BrowserWindow.getAllWindows().length === 0) {
+    createWindow({ startHidden: false });
+  } else {
+    showMainWindow();
+  }
+});
+
+app.on('before-quit', (event) => {
+  isQuitting = true;
+
+  if (appSettings.clearCacheOnExit && !quitCacheCleared) {
+    quitCacheCleared = true;
+    event.preventDefault();
+    requestCacheClear(1500)
+      .catch(() => {})
+      .finally(() => {
+        killBackendWorker();
+        app.quit();
+      });
+    return;
+  }
+
+  killBackendWorker();
 });
 
 app.on('window-all-closed', () => {

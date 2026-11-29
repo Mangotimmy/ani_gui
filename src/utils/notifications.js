@@ -9,11 +9,18 @@ const NOTIFICATIONS_STORAGE_KEY = 'aniflix_notifications';
 const NOTIFIED_EPISODES_KEY = 'aniflix_notified_episodes';
 const DESKTOP_NOTIFICATIONS_KEY = 'aniflix_desktop_notifications';
 
+// In-memory mirror of the `showTrayNotifications` app setting. When set (even to false) it
+// wins over the persisted value so toggling the setting takes effect immediately.
+let trayNotificationsGate = null;
+
 export function isDesktopApp() {
   return typeof window !== 'undefined' && Boolean(window.aniflixDesktop?.isDesktop);
 }
 
 export function isDesktopNotificationsEnabled() {
+  // The Settings "showTrayNotifications" master switch can only force notifications OFF;
+  // the Navbar bell toggle (localStorage) remains an independent second mute.
+  if (trayNotificationsGate === false) return false;
   try {
     const raw = localStorage.getItem(DESKTOP_NOTIFICATIONS_KEY);
     return raw === null ? true : raw === 'true';
@@ -23,10 +30,21 @@ export function isDesktopNotificationsEnabled() {
 }
 
 export function setDesktopNotificationsEnabled(enabled) {
+  // Owned by the Navbar bell toggle: persists the user's mute preference only.
   try {
     localStorage.setItem(DESKTOP_NOTIFICATIONS_KEY, enabled ? 'true' : 'false');
     window.dispatchEvent(new CustomEvent('aniflix:notification_settings'));
   } catch {}
+}
+
+/**
+ * Called by App whenever the `showTrayNotifications` app setting changes.
+ * A disabled master switch suppresses every OS-level toast; the in-app notification
+ * center keeps working. The Navbar mute is still honoured when this is enabled.
+ */
+export function applyTrayNotificationSetting(enabled) {
+  if (typeof enabled !== 'boolean') return;
+  trayNotificationsGate = enabled;
 }
 
 export function isNotificationSupported() {

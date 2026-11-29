@@ -30,18 +30,30 @@ import { getSkipTimes } from './services/aniskip.js';
 import { listComments, addComment, deleteComment } from './services/commentsService.js';
 import { resolveStream, getAvailableEpisodes } from './services/streamResolver.js';
 import { launchMpv, openFolder, openMagnetLink } from './services/playerLauncher.js';
-import { downloadManager } from './services/downloader.js';
-import { handleProxyStream, handleProxyImage } from './services/proxy.js';
+import { downloadManager, DEFAULT_DOWNLOAD_DIR } from './services/downloader.js';
+import { applyRuntimeNetworkOptions } from './services/networkOptions.js';
+import { handleProxyStream, handleProxyImage, handleSubtitleProxy } from './services/proxy.js';
 import { mediaCache } from './services/mediaCache.js';
 import { handleSubtitleTranslate } from './services/subtitleTranslator.js';
-import { 
-  getEnvironmentStatus, 
-  installAllPlugins, 
-  updateAllPlugins, 
+import {
+  getEnvironmentStatus,
+  installAllPlugins,
+  updateAllPlugins,
   removePlugins,
   checkAppUpdate,
-  isContainerEnvironment 
+  isContainerEnvironment,
+  getEnvironmentCommand
 } from './services/environment.js';
+import sharedSettings from '../shared/settings.defaults.cjs';
+import * as OpenCC from 'opencc-js';
+
+const {
+  DEFAULT_APP_SETTINGS,
+  LEGACY_DEFAULTS,
+  SETTING_KEYS,
+  sanitizeAppSettings,
+  mergeWithDefaults
+} = sharedSettings;
 import { computeRecommendations, getRecommendationEngineStatus } from './services/recommendation.js';
 import { findLocalSubtitles, assToVtt, srtToVtt } from './services/localSubtitleService.js';
 import fs from 'fs';
@@ -75,70 +87,160 @@ const DEFAULT_ENABLED_SOURCES = {
   webembed: true
 };
 
+// One merged settings object: the 63 shared app settings (single source of truth) plus the
+// legacy keys that older features still read (GPU profile, sources, Bahamut cookie, ...).
+const LEGACY_SETTING_KEYS = [
+  'gpuProfile',
+  'enableUpscale',
+  'enableBackdropBlur',
+  'mpvProfile',
+  'uiScale',
+  'bahamutCookie',
+  'enabledSources',
+  'enableWebEmbedFallback',
+  'customEmbedTemplate',
+  'theme'
+];
+
 const DEFAULT_SETTINGS = {
-  gpuProfile: 'igpu',          // 'igpu' | 'standard' | 'software'
-  enableUpscale: false,        // false = disable AI upscaling (prevents 98% 3D load on iGPU)
-  enableBackdropBlur: false,   // false = low-power UI background without GPU blur
-  mpvProfile: 'igpu',          // 'igpu' | 'high-quality'
-  uiScale: 1.0,                // UI scale factor (0.8 - 1.5)
-  bahamutCookie: '',           // Optional user-provided BAHAID+BAHARUNE cookie for ani.gamer.com.tw
-  enabledSources: { ...DEFAULT_ENABLED_SOURCES },
-  enableWebEmbedFallback: true,
-  customEmbedTemplate: ''
+  ...LEGACY_DEFAULTS,
+  ...DEFAULT_APP_SETTINGS,
+  enabledSources: { ...DEFAULT_ENABLED_SOURCES, ...(LEGACY_DEFAULTS.enabledSources || {}) }
 };
 
 let inMemorySettings = { ...DEFAULT_SETTINGS };
 
+function coerceLegacySettings(patch = {}) {
+  const clean = {};
+  if (!patch || typeof patch !== 'object') return clean;
+
+  if (patch.gpuProfile !== undefined && ['igpu', 'standard', 'software'].includes(patch.gpuProfile)) {
+    clean.gpuProfile = patch.gpuProfile;
+  }
+  if (patch.enableUpscale !== undefined) clean.enableUpscale = Boolean(patch.enableUpscale);
+  if (patch.enableBackdropBlur !== undefined) clean.enableBackdropBlur = Boolean(patch.enableBackdropBlur);
+  if (patch.mpvProfile !== undefined && ['igpu', 'high-quality'].includes(patch.mpvProfile)) {
+    clean.mpvProfile = patch.mpvProfile;
+  }
+  if (patch.uiScale !== undefined && Number.isFinite(Number(patch.uiScale))) {
+    clean.uiScale = Math.max(0.6, Math.min(2.0, Number(patch.uiScale)));
+  }
+  if (patch.bahamutCookie !== undefined) clean.bahamutCookie = String(patch.bahamutCookie || '').trim();
+  if (patch.enabledSources && typeof patch.enabledSources === 'object') {
+    clean.enabledSources = { ...patch.enabledSources };
+  }
+  if (patch.enableWebEmbedFallback !== undefined) {
+    clean.enableWebEmbedFallback = Boolean(patch.enableWebEmbedFallback);
+  }
+  if (patch.customEmbedTemplate !== undefined) {
+    clean.customEmbedTemplate = String(patch.customEmbedTemplate || '').trim();
+  }
+  if (patch.theme !== undefined && ['dark', 'light', 'system'].includes(patch.theme)) {
+    clean.theme = patch.theme;
+  }
+  return clean;
+}
+
 function getAppSettings() {
+  let parsed = {};
   try {
     if (fs.existsSync(SETTINGS_FILE)) {
       const raw = fs.readFileSync(SETTINGS_FILE, 'utf-8');
-      const parsed = JSON.parse(raw);
-      inMemorySettings = {
-        ...DEFAULT_SETTINGS,
-        ...inMemorySettings,
-        ...parsed,
-        enabledSources: {
-          ...DEFAULT_ENABLED_SOURCES,
-          ...(parsed.enabledSources && typeof parsed.enabledSources === 'object' ? parsed.enabledSources : {})
-        },
-        downloadDir: downloadManager.downloadDir,
-        maxConcurrent: downloadManager.maxConcurrent
-      };
-      return inMemorySettings;
+      parsed = JSON.parse(raw) || {};
     }
   } catch (err) {
     console.warn('Failed to read settings.json:', err.message);
   }
-  return {
+
+  // Validate only the shared 63 keys; legacy keys are merged verbatim on top.
+  const validatedApp = mergeWithDefaults(parsed);
+  const parsedEnabledSources = parsed.enabledSources && typeof parsed.enabledSources === 'object'
+    ? parsed.enabledSources
+    : {};
+
+  inMemorySettings = {
     ...DEFAULT_SETTINGS,
     ...inMemorySettings,
-    downloadDir: downloadManager.downloadDir,
+    ...parsed,
+    ...validatedApp,
+    enabledSources: {
+      ...DEFAULT_ENABLED_SOURCES,
+      ...(LEGACY_DEFAULTS.enabledSources || {}),
+      ...(inMemorySettings.enabledSources || {}),
+      ...parsedEnabledSources
+    },
+    // The persisted value wins; an empty value means "use the platform default folder",
+    // which we report as the live DownloadManager directory so the UI always shows a path.
+    downloadDir: parsed.downloadDir || inMemorySettings.downloadDir || downloadManager.downloadDir || DEFAULT_DOWNLOAD_DIR,
     maxConcurrent: downloadManager.maxConcurrent
   };
+
+  return inMemorySettings;
 }
 
 function saveAppSettings(newSettings) {
-  inMemorySettings = { ...getAppSettings(), ...newSettings };
+  const patch = newSettings && typeof newSettings === 'object' ? newSettings : {};
+
+  // Merge into the raw on-disk object so legacy / unknown keys survive a save, and avoid
+  // pinning a *derived* default downloadDir into the file when the caller did not set one.
+  let raw = {};
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) {
+      raw = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf-8')) || {};
+    }
+  } catch (err) {
+    console.warn('Failed to read settings.json before save:', err.message);
+  }
+
+  const toWrite = { ...raw, ...patch };
+  if (!Object.prototype.hasOwnProperty.call(patch, 'downloadDir') && !raw.downloadDir) {
+    delete toWrite.downloadDir;
+  }
+
+  inMemorySettings = {
+    ...getAppSettings(),
+    ...patch,
+    ...(Object.prototype.hasOwnProperty.call(patch, 'downloadDir') ? { downloadDir: patch.downloadDir } : {})
+  };
+
   try {
     const dataDir = path.dirname(SETTINGS_FILE);
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(inMemorySettings, null, 2), 'utf-8');
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(toWrite, null, 2), 'utf-8');
   } catch (err) {
     console.warn('Failed to save settings.json to disk (falling back to memory):', err.message);
   }
   return inMemorySettings;
 }
 
-// Ensure saved downloadDir is loaded into downloadManager upon startup
+/** Mirror the downloader-related settings onto the live DownloadManager instance. */
+function applyDownloaderSettings(settings) {
+  if (!settings) return null;
+  return downloadManager.applySettings({
+    downloadDir: settings.downloadDir,
+    maxConcurrent: settings.maxConcurrentDownloads,
+    speedLimitMBps: settings.downloadSpeedLimitMBps,
+    autoEmbedSubtitles: settings.autoEmbedSubtitlesInDownload
+  });
+}
+
+// Ensure saved settings (download dir / concurrency / speed limit) are applied at startup.
 try {
   const initialSettings = getAppSettings();
-  if (initialSettings.downloadDir) {
-    downloadManager.setDownloadDir(initialSettings.downloadDir);
-  }
-} catch {}
+  applyDownloaderSettings(initialSettings);
+} catch (err) {
+  console.warn('Failed to apply initial downloader settings:', err.message);
+}
+
+// Apply the user's proxy choice before any resolver/download request goes out.
+// (Electron main mirrors proxyMode=custom into ANIFLIX_PROXY_URL before spawning the worker.)
+try {
+  await applyRuntimeNetworkOptions();
+} catch (err) {
+  console.warn('Failed to apply runtime network options:', err.message);
+}
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -548,6 +650,17 @@ app.post('/api/cache/clear', (req, res) => {
 
 app.get('/api/subtitles/translate', handleSubtitleTranslate);
 
+// Remote subtitle proxy (CORS-free fetching of third-party .vtt / .ass files).
+app.get('/api/subtitles/proxy', handleSubtitleProxy);
+
+// Traditional <-> Simplified conversion for local subtitle files (query `convert`).
+const toTraditionalSubs = typeof OpenCC.Converter === 'function'
+  ? OpenCC.Converter({ from: 'cn', to: 'tw' })
+  : null;
+const toSimplifiedSubs = typeof OpenCC.Converter === 'function'
+  ? OpenCC.Converter({ from: 'tw', to: 'cn' })
+  : null;
+
 // Auto-discover matching local subtitle files (.vtt, .srt, .ass, .ssa)
 app.get('/api/subtitles/local', async (req, res) => {
   try {
@@ -560,7 +673,8 @@ app.get('/api/subtitles/local', async (req, res) => {
   }
 });
 
-// Stream local subtitle file converted to WebVTT on the fly
+// Stream local subtitle file converted to WebVTT on the fly.
+// `?convert=trad|simp` additionally converts the cue text (OpenCC) without a round trip.
 app.get('/api/subtitles/local/file', (req, res) => {
   try {
     const filePath = req.query.path;
@@ -572,13 +686,25 @@ app.get('/api/subtitles/local/file', (req, res) => {
     res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
 
+    let payload = raw;
     if (ext === '.ass' || ext === '.ssa') {
-      res.send(assToVtt(raw));
+      payload = assToVtt(raw);
     } else if (ext === '.srt') {
-      res.send(srtToVtt(raw));
-    } else {
-      res.send(raw);
+      payload = srtToVtt(raw);
     }
+
+    const convertRaw = String(req.query.convert || '').toLowerCase();
+    const convert = convertRaw === 'to-trad' ? 'trad'
+      : convertRaw === 'to-simp' ? 'simp'
+        : convertRaw;
+    try {
+      if (convert === 'trad' && toTraditionalSubs) payload = toTraditionalSubs(payload);
+      else if (convert === 'simp' && toSimplifiedSubs) payload = toSimplifiedSubs(payload);
+    } catch (convErr) {
+      console.warn('[Subtitles] Script conversion failed:', convErr.message);
+    }
+
+    res.send(payload);
   } catch (err) {
     res.status(500).send(`Error reading subtitle: ${err.message}`);
   }
@@ -591,7 +717,7 @@ app.post('/api/stream', async (req, res) => {
       candidates, 
       episode = 1, 
       mode = 'sub', 
-      quality = 'best', 
+      quality,
       maxAiredCap, 
       source = 'auto', 
       tmdbId, 
@@ -602,12 +728,42 @@ app.post('/api/stream', async (req, res) => {
       lang = 'zh-TW'
     } = req.body;
     const appSettings = getAppSettings();
+
+    // Every resolver decision that is user-tunable comes from the 63-key app settings.
+    // `options` is forwarded as a single object so the resolver can consume new settings
+    // without growing its argument list; the legacy named arguments are kept for
+    // backwards compatibility with older resolver builds.
+    const options = {
+      quality: quality || appSettings.defaultQuality || 'best',
+      mode,
+      lang,
+      autoSourceFallback: appSettings.autoSourceFallback !== false,
+      sourcePriorityOrder: Array.isArray(appSettings.sourcePriorityOrder) ? appSettings.sourcePriorityOrder : null,
+      resolverTimeoutMs: appSettings.resolverTimeoutMs,
+      circuitBreakerCooldownMinutes: appSettings.circuitBreakerCooldownMinutes,
+      maxStreamRetryCount: appSettings.maxStreamRetryCount,
+      primary5dmDomain: appSettings.primary5dmDomain,
+      autoConvertSearchTradToSimp: appSettings.autoConvertSearchTradToSimp !== false,
+      proxyMode: appSettings.proxyMode,
+      customProxyUrl: appSettings.customProxyUrl || '',
+      customUserAgent: appSettings.customUserAgent || '',
+      enableDohDns: appSettings.enableDohDns !== false,
+      shareSessionCookiesWithResolver: appSettings.shareSessionCookiesWithResolver !== false,
+      enableWebEmbedFallback: appSettings.enableWebEmbedFallback !== false,
+      customEmbedTemplate: appSettings.customEmbedTemplate || '',
+      bahamutCookie: appSettings.bahamutCookie || '',
+      enabledSources: appSettings.enabledSources || DEFAULT_ENABLED_SOURCES,
+      defaultSubtitleLang: appSettings.defaultSubtitleLang,
+      autoConvertSubtitlesTradSimp: appSettings.autoConvertSubtitlesTradSimp,
+      baseUrl: `${req.protocol}://${req.get('host')}`
+    };
+
     const streamData = await resolveStream({ 
       animeTitle, 
       candidates, 
       episode, 
       mode, 
-      quality, 
+      quality: options.quality,
       maxAiredCap, 
       source, 
       tmdbId, 
@@ -616,10 +772,11 @@ app.post('/api/stream', async (req, res) => {
       synonyms,
       trailer,
       lang,
-      bahamutCookie: appSettings.bahamutCookie || '',
-      enabledSources: appSettings.enabledSources || DEFAULT_ENABLED_SOURCES,
-      enableWebEmbedFallback: appSettings.enableWebEmbedFallback !== false,
-      customEmbedTemplate: appSettings.customEmbedTemplate || ''
+      options,
+      bahamutCookie: options.bahamutCookie,
+      enabledSources: options.enabledSources,
+      enableWebEmbedFallback: options.enableWebEmbedFallback,
+      customEmbedTemplate: options.customEmbedTemplate
     });
     if (!streamData || streamData.success === false) {
       return res.status(200).json({
@@ -968,9 +1125,41 @@ app.delete('/api/users/:username', (req, res) => {
   }
 });
 
+// CPU load sampling. os.loadavg() returns zeros on Windows, so derive the load from the
+// delta of os.cpus() times between two calls (the first call uses loadavg as a fallback).
+function readCpuTimes() {
+  const cpus = os.cpus() || [];
+  let idle = 0;
+  let total = 0;
+  for (const cpu of cpus) {
+    const times = cpu.times || {};
+    for (const value of Object.values(times)) total += Number(value) || 0;
+    idle += Number(times.idle) || 0;
+  }
+  return { idle, total, cores: cpus.length };
+}
+
+let lastCpuSnapshot = readCpuTimes();
+
+function getCpuLoadPercent() {
+  const current = readCpuTimes();
+  const previous = lastCpuSnapshot;
+  lastCpuSnapshot = current;
+  if (previous && current.total > previous.total) {
+    const idleDelta = current.idle - previous.idle;
+    const totalDelta = current.total - previous.total;
+    if (totalDelta > 0) {
+      const load = (1 - idleDelta / totalDelta) * 100;
+      return Math.max(0, Math.min(100, Math.round(load * 10) / 10));
+    }
+  }
+  const cores = current.cores || 1;
+  const loadAvg = (typeof os.loadavg === 'function' ? os.loadavg()[0] : 0) || 0;
+  return Math.max(0, Math.min(100, Math.round((loadAvg / cores) * 1000) / 10));
+}
+
 // Helper to format friendly OS Name
-function getFriendlyOSName() {
-  const plat = process.platform;
+function getFriendlyOSName() {  const plat = process.platform;
   const rel = os.release() || '';
   if (plat === 'win32') {
     const build = parseInt(rel.split('.')[2] || '0', 10);
@@ -1010,6 +1199,9 @@ app.get('/api/system/info', (req, res) => {
       nodeVersion: process.version,
       uptime: Math.floor(process.uptime()),
       memory: process.memoryUsage(),
+      cpuLoad: getCpuLoadPercent(),
+      cpuCores: (os.cpus() || []).length,
+      loadAverage: typeof os.loadavg === 'function' ? os.loadavg() : [0, 0, 0],
       downloadDir: downloadManager.downloadDir,
       isContainer,
       containerType: isContainer ? (fs.existsSync('/etc/alpine-release') ? 'Linux Alpine' : 'Linux Container') : null,
@@ -1172,39 +1364,92 @@ app.get('/api/system/folder-presets', (req, res) => {
 });
 
 app.get('/api/settings', (req, res) => {
+  const current = getAppSettings();
   res.json({
     success: true,
-    ...getAppSettings()
+    ...current,
+    settings: current
   });
 });
 
 app.post('/api/settings', (req, res) => {
-  const {
-    downloadDir, gpuProfile, enableUpscale, enableBackdropBlur,
-    mpvProfile, uiScale, bahamutCookie, enabledSources,
-    enableWebEmbedFallback, customEmbedTemplate
-  } = req.body;
-  if (downloadDir) {
-    downloadManager.setDownloadDir(downloadDir);
-  }
-  const current = getAppSettings();
-  const mergedEnabledSources = (enabledSources && typeof enabledSources === 'object')
-    ? { ...DEFAULT_ENABLED_SOURCES, ...(current.enabledSources || {}), ...enabledSources }
-    : undefined;
+  try {
+    const body = req.body || {};
+    const current = getAppSettings();
 
-  const updated = saveAppSettings({
-    ...(downloadDir ? { downloadDir } : {}),
-    ...(gpuProfile !== undefined ? { gpuProfile } : {}),
-    ...(enableUpscale !== undefined ? { enableUpscale } : {}),
-    ...(enableBackdropBlur !== undefined ? { enableBackdropBlur } : {}),
-    ...(mpvProfile !== undefined ? { mpvProfile } : {}),
-    ...(uiScale !== undefined ? { uiScale: Math.max(0.6, Math.min(2.0, Number(uiScale) || 1.0)) } : {}),
-    ...(bahamutCookie !== undefined ? { bahamutCookie: String(bahamutCookie || '').trim() } : {}),
-    ...(mergedEnabledSources ? { enabledSources: mergedEnabledSources } : {}),
-    ...(enableWebEmbedFallback !== undefined ? { enableWebEmbedFallback: Boolean(enableWebEmbedFallback) } : {}),
-    ...(customEmbedTemplate !== undefined ? { customEmbedTemplate: String(customEmbedTemplate || '').trim() } : {})
-  });
-  res.json({ success: true, ...updated });
+    // Validate the 63 shared keys with the shared sanitizer, and the legacy keys separately.
+    const cleanApp = sanitizeAppSettings(body);
+    const legacyPatch = coerceLegacySettings(body);
+
+    let mergedEnabledSources;
+    if (legacyPatch.enabledSources) {
+      mergedEnabledSources = {
+        ...DEFAULT_ENABLED_SOURCES,
+        ...(current.enabledSources || {}),
+        ...legacyPatch.enabledSources
+      };
+      delete legacyPatch.enabledSources;
+    }
+
+    const patch = {
+      ...cleanApp,
+      ...(mergedEnabledSources ? { enabledSources: mergedEnabledSources } : {}),
+      ...legacyPatch
+    };
+
+    const updated = saveAppSettings(patch);
+    // Apply downloader-related settings immediately (no restart needed).
+    const downloaderState = applyDownloaderSettings(updated);
+    // Re-read so derived values (e.g. a cleared downloadDir) match what GET returns.
+    const effective = getAppSettings();
+
+    res.json({ success: true, ...effective, settings: effective, downloader: downloaderState });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Reset all settings, or only the listed keys, back to their defaults.
+app.post('/api/settings/reset', (req, res) => {
+  try {
+    const body = req.body || {};
+    const requested = Array.isArray(body.keys) && body.keys.length > 0
+      ? Array.from(new Set(body.keys.map(String)))
+      : null;
+
+    const appKeys = requested ? requested.filter(key => SETTING_KEYS.includes(key)) : SETTING_KEYS.slice();
+    const legacyKeys = requested
+      ? requested.filter(key => LEGACY_SETTING_KEYS.includes(key))
+      : LEGACY_SETTING_KEYS.slice();
+
+    const patch = {};
+    for (const key of appKeys) patch[key] = DEFAULT_APP_SETTINGS[key];
+    for (const key of legacyKeys) {
+      if (key === 'enabledSources') {
+        patch.enabledSources = {
+          ...DEFAULT_ENABLED_SOURCES,
+          ...(LEGACY_DEFAULTS.enabledSources || {})
+        };
+      } else {
+        patch[key] = LEGACY_DEFAULTS[key];
+      }
+    }
+
+    const updated = saveAppSettings(patch);
+    const downloaderState = applyDownloaderSettings(updated);
+    // Re-read so derived values (e.g. a cleared downloadDir) match what GET returns.
+    const effective = getAppSettings();
+
+    res.json({
+      success: true,
+      ...effective,
+      settings: effective,
+      resetKeys: [...appKeys, ...legacyKeys],
+      downloader: downloaderState
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // --- Environment & Plugins Routes ---
@@ -1225,15 +1470,19 @@ app.get('/api/environment/install/stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
+  const command = getEnvironmentCommand('install');
   const sendLog = (text) => {
     res.write(`data: ${JSON.stringify({ text })}\n\n`);
   };
 
+  // First event: the exact script that will be executed (for 複製指令 in the console).
+  try { res.write(`data: ${JSON.stringify({ command, action: 'install' })}\n\n`); } catch {}
+
   try {
     const result = await installAllPlugins(sendLog);
-    res.write(`data: ${JSON.stringify({ done: true, success: result.success })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, success: Boolean(result?.success), command, dryRun: Boolean(result?.dryRun) })}\n\n`);
   } catch (err) {
-    res.write(`data: ${JSON.stringify({ done: true, error: err.message })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, error: err.message, command })}\n\n`);
   }
   res.end();
 });
@@ -1245,15 +1494,18 @@ app.get('/api/environment/update/stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
+  const command = getEnvironmentCommand('update');
   const sendLog = (text) => {
     res.write(`data: ${JSON.stringify({ text })}\n\n`);
   };
 
+  try { res.write(`data: ${JSON.stringify({ command, action: 'update' })}\n\n`); } catch {}
+
   try {
     const result = await updateAllPlugins(sendLog);
-    res.write(`data: ${JSON.stringify({ done: true, success: result.success })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, success: Boolean(result?.success), command, dryRun: Boolean(result?.dryRun) })}\n\n`);
   } catch (err) {
-    res.write(`data: ${JSON.stringify({ done: true, error: err.message })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, error: err.message, command })}\n\n`);
   }
   res.end();
 });
@@ -1265,15 +1517,18 @@ app.get('/api/environment/remove/stream', async (req, res) => {
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders();
 
+  const command = getEnvironmentCommand('remove');
   const sendLog = (text) => {
     res.write(`data: ${JSON.stringify({ text })}\n\n`);
   };
 
+  try { res.write(`data: ${JSON.stringify({ command, action: 'remove' })}\n\n`); } catch {}
+
   try {
     const result = await removePlugins(sendLog);
-    res.write(`data: ${JSON.stringify({ done: true, success: result.success })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, success: Boolean(result?.success), command, dryRun: Boolean(result?.dryRun) })}\n\n`);
   } catch (err) {
-    res.write(`data: ${JSON.stringify({ done: true, error: err.message })}\n\n`);
+    res.write(`data: ${JSON.stringify({ done: true, error: err.message, command })}\n\n`);
   }
   res.end();
 });

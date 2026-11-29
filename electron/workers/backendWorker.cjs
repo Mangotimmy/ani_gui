@@ -1,0 +1,192 @@
+// electron/workers/backendWorker.cjs - Utility-process host for the AniFlix Express backend.
+//
+// The Electron main process forks this file with utilityProcess.fork(). The ESM server
+// (server/index.js) is imported here instead of in the main process, so SQLite, HLS proxying,
+// downloads and thumbnail work never block the UI thread.
+//
+// IPC contract (process.parentPort on both sides):
+//   main -> worker: { type: 'rpc:request', id, method, params }   // ping | shutdown
+//   worker -> main: { type: 'rpc:request', id, method, params }   // selectFolder | openDevTools
+//   both:           { type: 'rpc:response', id, result | error }
+//   worker -> main: { type: 'ready', pid, port } after the server module is loaded
+//   worker -> main: { type: 'fatal', error } right before exiting with code 1
+'use strict';
+
+const path = require('path');
+const fs = require('fs');
+const { pathToFileURL } = require('url');
+
+const parentPort = process.parentPort || null;
+
+// worker -> main RPC bookkeeping.
+let nextRequestId = 1;
+const pendingRequests = new Map();
+let shuttingDown = false;
+
+function post(message) {
+  if (!parentPort) return false;
+  try {
+    parentPort.postMessage(message);
+    return true;
+  } catch (err) {
+    console.error('[backendWorker] Could not post message to main process:', err && err.message);
+    return false;
+  }
+}
+
+function callMain(method, params, timeoutMs = 10000) {
+  if (!parentPort) {
+    return Promise.reject(new Error('No parent port available (backend worker started standalone)'));
+  }
+
+  const id = nextRequestId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingRequests.delete(id);
+      reject(new Error(`Main process RPC '${method}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    if (timer.unref) timer.unref();
+
+    pendingRequests.set(id, { resolve, reject, timer });
+
+    try {
+      parentPort.postMessage({ type: 'rpc:request', id, method, params: params || {} });
+    } catch (err) {
+      clearTimeout(timer);
+      pendingRequests.delete(id);
+      reject(err);
+    }
+  });
+}
+
+function settleRequest(message) {
+  const pending = pendingRequests.get(message.id);
+  if (!pending) return;
+  pendingRequests.delete(message.id);
+  clearTimeout(pending.timer);
+  if (message.error) {
+    pending.reject(new Error(String(message.error)));
+  } else {
+    pending.resolve(message.result);
+  }
+}
+
+function shutdown(reason) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[backendWorker] Shutting down (${reason}).`);
+  // Give pending IPC a tick to flush, then terminate. Express' listening socket closes with
+  // the process, which is all the shutdown this worker needs.
+  setTimeout(() => process.exit(0), 100);
+}
+
+async function handleMainRequest(message) {
+  const id = message.id;
+  try {
+    let result = null;
+
+    if (message.method === 'ping') {
+      result = {
+        ok: true,
+        pid: process.pid,
+        uptimeSeconds: Math.round(process.uptime()),
+        shuttingDown
+      };
+    } else if (message.method === 'shutdown') {
+      post({ type: 'rpc:response', id, result: { ok: true } });
+      shutdown('main process requested shutdown');
+      return;
+    } else {
+      throw new Error(`Unknown RPC method: ${message.method}`);
+    }
+
+    post({ type: 'rpc:response', id, result });
+  } catch (err) {
+    post({ type: 'rpc:response', id, error: err && err.message ? err.message : String(err) });
+  }
+}
+
+function handleMessage(rawMessage) {
+  // utilityProcess delivers `{ data }`; tolerate a bare payload too.
+  const message = rawMessage && rawMessage.data !== undefined ? rawMessage.data : rawMessage;
+  if (!message || typeof message !== 'object') return;
+
+  if (message.type === 'rpc:response') {
+    settleRequest(message);
+    return;
+  }
+  if (message.type === 'rpc:request') {
+    // The backend routes call global.__openDevTools / global.__selectFolder. Those stubs call
+    // back into the main process, which owns DevTools and native dialogs.
+    void handleMainRequest(message);
+    return;
+  }
+  if (message.type === 'shutdown') {
+    shutdown('main process sent shutdown');
+  }
+}
+
+if (parentPort) {
+  parentPort.on('message', handleMessage);
+}
+
+// The Express route handlers expect these globals before they are invoked. Install the RPC
+// stubs before importing the server so /api/system/info reports Electron capabilities
+// correctly on its very first call.
+global.__openDevTools = () => {
+  // The route expects a synchronous boolean; the actual toggle happens in the main process.
+  callMain('openDevTools').catch((err) => {
+    console.error('[backendWorker] openDevTools RPC failed:', err && err.message);
+  });
+  return true;
+};
+
+global.__selectFolder = async (defaultPath) => {
+  try {
+    const selected = await callMain('selectFolder', { defaultPath: defaultPath || '' }, 120000);
+    return selected || null;
+  } catch (err) {
+    console.error('[backendWorker] selectFolder RPC failed:', err && err.message);
+    return null;
+  }
+};
+
+function resolveServerEntry() {
+  const direct = path.join(__dirname, '..', '..', 'server', 'index.js');
+  // server/ is asar-unpacked in packaged builds; prefer the real file when it exists.
+  const unpacked = direct.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2');
+  for (const candidate of [unpacked, direct]) {
+    try {
+      if (fs.existsSync(candidate)) return candidate;
+    } catch {
+      // keep looking
+    }
+  }
+  return direct;
+}
+
+async function boot() {
+  const serverEntry = resolveServerEntry();
+  if (!fs.existsSync(serverEntry)) {
+    throw new Error(`Backend entry not found: ${serverEntry}`);
+  }
+
+  await import(pathToFileURL(serverEntry).href);
+
+  post({ type: 'ready', pid: process.pid, port: Number(process.env.PORT || 3001) });
+  console.log(`[backendWorker] Backend server loaded from ${serverEntry}`);
+}
+
+process.on('unhandledRejection', (reason) => {
+  // The server has always tolerated stray rejections; keep the worker alive and log instead
+  // of letting the utility process die and trigger a main-process respawn storm.
+  console.error('[backendWorker] Unhandled rejection:', reason && reason.stack ? reason.stack : reason);
+});
+
+boot().catch((err) => {
+  const message = err && err.message ? err.message : String(err);
+  console.error('[backendWorker] Fatal startup error:', err && err.stack ? err.stack : message);
+  post({ type: 'fatal', error: message });
+  // Let the fatal message reach the main process before the process disappears.
+  setTimeout(() => process.exit(1), 100);
+});

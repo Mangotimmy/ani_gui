@@ -1,8 +1,11 @@
 // server/services/mediaCache.js - High-Performance Disk Cache for Video Segments & Thumbnails
 //
-// Everything lives under resolveWritableCacheDir() so the cache survives restarts and is
-// actually reused on the next playback (previously path.resolve('server/data') depended on
-// process.cwd(), so Docker/Electron wrote the cache to a path that was thrown away).
+// Everything lives under resolveWritableCacheDir() (ANIFLIX_CACHE_DIR -> DATA_DIR/cache ->
+// OS temp dir) so the cache survives restarts and is actually reused on the next playback
+// (previously path.resolve('server/data') depended on process.cwd(), so Docker/Electron
+// wrote the cache to a path that was thrown away).
+// Size budgets are env-tunable: ANIFLIX_VIDEO_CACHE_BYTES / ANIFLIX_IMAGE_CACHE_BYTES /
+// ANIFLIX_MAX_CACHED_FILE_BYTES.
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';

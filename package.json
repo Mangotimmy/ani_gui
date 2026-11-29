@@ -48,8 +48,15 @@
       "dist/**/*",
       "server/**/*",
       "electron/**/*",
+      "shared/**/*",
       "build/**/*",
       "package.json"
+    ],
+    "asarUnpack": [
+      "electron/workers/**/*",
+      "server/**/*",
+      "shared/**/*",
+      "dist/**/*"
     ],
     "win": {
       "icon": "build/icon.ico",
@@ -77,6 +84,7 @@
   },
   "dependencies": {
     "cors": "^2.8.5",
+    "electron-store": "^7.0.3",
     "electron-updater": "^6.8.9",
     "express": "^4.21.2",
     "hls.js": "^1.7.3",
@@ -84,7 +92,8 @@
     "opencc-js": "^1.4.2",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
-    "undici": "^6.29.0"
+    "undici": "^6.29.0",
+    "v8-compile-cache": "^2.4.0"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.3.3",

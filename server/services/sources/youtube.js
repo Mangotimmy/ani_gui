@@ -1,5 +1,6 @@
 // server/services/sources/youtube.js - YouTube Full Anime Series & Episode Resolver
 import { BoundedCache } from '../cache.js';
+import { normalizeSubtitleTracks } from '../subtitleTracks.js';
 
 const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
@@ -223,6 +224,11 @@ export async function resolveYouTubeStream({
   if (matchedEpisode && matchedEpisode.id) {
     const videoId = matchedEpisode.id;
     const streamUrl = `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&rel=0&enablejsapi=1`;
+    const headers = {
+      Referer: `https://www.youtube.com/watch?v=${videoId}`,
+      'User-Agent': BROWSER_UA,
+      Origin: 'https://www.youtube.com'
+    };
     return {
       success: true,
       source: 'youtube',
@@ -232,6 +238,10 @@ export async function resolveYouTubeStream({
       proxiedStreamUrl: streamUrl,
       isEmbed: true,
       isEmbedSource: true,
+      type: 'embed',
+      headers,
+      subtitles: normalizeSubtitleTracks({ tracks: [], referer: headers.Referer, headers, source: 'youtube' }),
+      proxiedSubtitles: [],
       videoId,
       watchUrl: `https://www.youtube.com/watch?v=${videoId}`,
       videoTitle: matchedEpisode.title,

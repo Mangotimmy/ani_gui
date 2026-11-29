@@ -24,14 +24,16 @@ const ScheduleView = React.lazy(() => import('./components/ScheduleView'));
 import { 
   Flame, Star, Trophy, Swords, Sparkles, Loader2, 
   Search, Heart, Calendar, History, Trash2, Clock, Play,
-  Compass, Filter, Layers, ChevronDown, Building2
+  Compass, Filter, Layers, ChevronDown, Building2, X
 } from 'lucide-react';
 import { getSavedLanguage, saveLanguage, createTranslator } from './utils/i18n';
 import { 
   sendAnimeNotification, 
   requestNotificationPermission, 
-  checkFavoritesForNewAiring 
+  checkFavoritesForNewAiring,
+  applyTrayNotificationSetting
 } from './utils/notifications';
+import { loadAppSettings, saveAppSettings, onSettingsChanged } from './utils/appSettings';
 import { getAnimeCoverUrl } from './utils/image';
 import { pickAnimeTitle } from './utils/titles';
 
@@ -755,6 +757,199 @@ function hasHomeCache() {
       mpvProfile: 'igpu'
     };
   });
+
+  // ---- 63-key application settings (mirror of shared/settings.defaults.cjs) ----
+  const [appSettings, setAppSettings] = useState(null);
+  const [backendToast, setBackendToast] = useState(null);
+  const startupPageAppliedRef = useRef(false);
+  const appSettingsStateRef = useRef(null);
+  const persistSettingsTimerRef = useRef(null);
+  appSettingsStateRef.current = appSettings;
+
+  /**
+   * Merge a settings patch into state.
+   * `meta.persisted === true` means the caller already wrote it (SettingsModal auto-save,
+   * reset, import); other callers (VideoPlayer inline controls) are persisted here with a
+   * short debounce so dragging a slider does not spam POST /api/settings.
+   */
+  const handleUpdateAppSettings = useCallback((patch, meta) => {
+    if (!patch || typeof patch !== 'object') return;
+    const keys = Object.keys(patch).filter(key => patch[key] !== undefined);
+    if (keys.length === 0) return;
+
+    const current = appSettingsStateRef.current || {};
+    const changed = keys.some(key => JSON.stringify(current[key]) !== JSON.stringify(patch[key]));
+    const nextState = { ...current, ...patch };
+    appSettingsStateRef.current = nextState;
+    setAppSettings(nextState);
+
+    if (typeof nextState.downloadDir === 'string' && nextState.downloadDir) setDownloadDir(nextState.downloadDir);
+    if (typeof nextState.showTrayNotifications === 'boolean') {
+      applyTrayNotificationSetting(nextState.showTrayNotifications);
+    }
+
+    if (meta?.persisted || !changed) return;
+
+    if (persistSettingsTimerRef.current) clearTimeout(persistSettingsTimerRef.current);
+    persistSettingsTimerRef.current = setTimeout(() => {
+      saveAppSettings(patch)
+        .then((merged) => {
+          if (!merged) return;
+          const mergedState = { ...(appSettingsStateRef.current || {}), ...merged };
+          appSettingsStateRef.current = mergedState;
+          setAppSettings(mergedState);
+        })
+        .catch(() => {});
+    }, 200);
+  }, []);
+
+  // Load settings once on mount; also react to changes from the desktop bridge / other tabs.
+  useEffect(() => {
+    let cancelled = false;
+
+    loadAppSettings()
+      .then((loaded) => {
+        if (cancelled || !loaded) return;
+        handleUpdateAppSettings(loaded, { persisted: true });
+        // startupPage decides the first tab exactly once per app launch (not on every update).
+        if (!startupPageAppliedRef.current) {
+          startupPageAppliedRef.current = true;
+          if (loaded.startupPage === 'favorites') setActiveTab('favorites');
+          else if (loaded.startupPage === 'history') setActiveTab('history');
+        }
+      })
+      .catch(() => {});
+
+    const unsubscribe = onSettingsChanged((next, source) => {
+      if (cancelled || !next) return;
+      if (source === 'save') return; // local saves already apply the server response
+      handleUpdateAppSettings(next, { persisted: true });
+    });
+
+    return () => {
+      cancelled = true;
+      if (persistSettingsTimerRef.current) clearTimeout(persistSettingsTimerRef.current);
+      try { unsubscribe?.(); } catch {}
+    };
+  }, [handleUpdateAppSettings]);
+
+  // uiLanguage <-> currentLang (two-way sync; each direction stops when values match).
+  useEffect(() => {
+    const langSetting = appSettings?.uiLanguage;
+    if (!langSetting || langSetting === currentLang) return;
+    handleSelectLang(langSetting);
+  }, [appSettings?.uiLanguage]);
+
+  useEffect(() => {
+    if (!appSettings?.uiLanguage || appSettings.uiLanguage === currentLang) return;
+    saveAppSettings({ uiLanguage: currentLang })
+      .then((merged) => { if (merged) setAppSettings(prev => ({ ...(prev || {}), ...merged })); })
+      .catch(() => {});
+  }, [currentLang]);
+
+  // pauseAnimationsInBackground: pause CSS animations while the window is not visible.
+  useEffect(() => {
+    if (typeof document === 'undefined') return undefined;
+    const enabled = appSettings?.pauseAnimationsInBackground !== false;
+    const desktop = typeof window !== 'undefined' ? window.aniflixDesktop : null;
+    const desktopApi = desktop?.desktop || null;
+    let desktopHidden = false;
+
+    const apply = () => {
+      const hidden = Boolean(document.hidden) || document.visibilityState === 'hidden' || desktopHidden;
+      if (enabled && hidden) document.body.classList.add('aniflix-pause-animations');
+      else document.body.classList.remove('aniflix-pause-animations');
+    };
+
+    apply();
+    document.addEventListener('visibilitychange', apply);
+
+    const offs = [];
+    if (typeof desktop?.onVisibilityChanged === 'function') {
+      offs.push(desktop.onVisibilityChanged((visible) => { desktopHidden = visible === false; apply(); }));
+    } else if (typeof desktop?.onWindowVisibility === 'function') {
+      offs.push(desktop.onWindowVisibility((visible) => { desktopHidden = visible === false; apply(); }));
+    } else if (desktopApi) {
+      if (typeof desktopApi.onWindowHidden === 'function') {
+        offs.push(desktopApi.onWindowHidden(() => { desktopHidden = true; apply(); }));
+      }
+      if (typeof desktopApi.onWindowShown === 'function') {
+        offs.push(desktopApi.onWindowShown(() => { desktopHidden = false; apply(); }));
+      }
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', apply);
+      document.body.classList.remove('aniflix-pause-animations');
+      offs.forEach((off) => { try { off?.(); } catch {} });
+    };
+  }, [appSettings?.pauseAnimationsInBackground]);
+
+  // Tray actions: "Downloads" opens the download manager, "Settings" opens this modal.
+  useEffect(() => {
+    const desktop = typeof window !== 'undefined' ? window.aniflixDesktop : null;
+    const desktopApi = desktop?.desktop || null;
+    const onTrayAction = desktop?.onTrayAction || desktopApi?.onTrayAction;
+    const onOpenDownloads = desktop?.onOpenDownloads;
+    if (typeof onTrayAction !== 'function' && typeof onOpenDownloads !== 'function') return undefined;
+
+    const offs = [];
+    const handleAction = (payload) => {
+      const action = typeof payload === 'string' ? payload : payload?.action || payload?.id || payload?.name;
+      if (!action) return;
+      if (action === 'downloads' || action === 'open-downloads') setIsDownloadsOpen(true);
+      else if (action === 'settings' || action === 'open-settings') handleOpenSettings('content');
+    };
+
+    if (typeof onTrayAction === 'function') {
+      const off = onTrayAction(handleAction);
+      if (typeof off === 'function') offs.push(off);
+    }
+    if (typeof onOpenDownloads === 'function') {
+      const off = onOpenDownloads(() => setIsDownloadsOpen(true));
+      if (typeof off === 'function') offs.push(off);
+    }
+
+    return () => offs.forEach((off) => { try { off(); } catch {} });
+  }, []);
+
+  // Backend status: toast when the desktop shell reports a reconnect / failure.
+  useEffect(() => {
+    const desktop = typeof window !== 'undefined' ? window.aniflixDesktop : null;
+    const onBackendStatus = desktop?.onBackendStatus || desktop?.desktop?.onBackendStatus;
+    let toastTimer = null;
+    let lastState = null;
+
+    const showToast = (message, tone = 'success') => {
+      setBackendToast({ message, tone, id: Date.now() });
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => setBackendToast(null), 4000);
+    };
+
+    let offStatus = null;
+    if (typeof onBackendStatus === 'function') {
+      offStatus = onBackendStatus((status) => {
+        const state = typeof status === 'string' ? status : status?.state || status?.status;
+        if (!state) return;
+        const wasDown = lastState === 'error' || lastState === 'disconnected' || lastState === 'offline';
+        if (state === 'ready' && wasDown) {
+          showToast(currentLang.startsWith('zh') ? '已重新連線至後端服務' : 'Reconnected to the backend service');
+        } else if (state === 'error' || state === 'disconnected' || state === 'offline') {
+          showToast(currentLang.startsWith('zh') ? '後端服務連線中斷，正在重新連線…' : 'Backend disconnected — reconnecting…', 'warn');
+        }
+        lastState = state;
+      });
+    }
+
+    const onOnline = () => showToast(currentLang.startsWith('zh') ? '網路已恢復連線' : 'Network connection restored');
+    window.addEventListener('online', onOnline);
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      if (toastTimer) clearTimeout(toastTimer);
+      if (typeof offStatus === 'function') offStatus();
+    };
+  }, []);
 
   // 1. Initial Content Data Fetching (Parallelized SWR Background Revalidation)
   useEffect(() => {
@@ -1586,7 +1781,9 @@ function hasHomeCache() {
   }, [uiScale]);
 
   const handleSaveSettings = async (settings) => {
-    // 1. Optimistically update local state & localStorage immediately (0ms UI reaction)
+    if (!settings || typeof settings !== 'object') return;
+
+    // 1. Optimistically update local GPU mirror & localStorage immediately (0ms UI reaction)
     setGpuSettings(prev => {
       const updated = {
         ...prev,
@@ -1601,23 +1798,26 @@ function hasHomeCache() {
       return updated;
     });
 
-    // 2. Persist to backend server
+    // 2. Persist through the shared settings store (desktop bridge when present, REST otherwise).
     try {
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings)
-      });
-      const d = await res.json();
-      if (d.downloadDir) setDownloadDir(d.downloadDir);
-      if (d.success) {
+      const merged = await saveAppSettings(settings);
+      if (merged) {
+        setAppSettings(prev => ({ ...(prev || {}), ...merged }));
+        if (merged.downloadDir) setDownloadDir(merged.downloadDir);
+        if (typeof merged.showTrayNotifications === 'boolean') {
+          applyTrayNotificationSetting(merged.showTrayNotifications);
+        }
+      }
+
+      // 3. Keep the GPU mirror in sync with whatever the server accepted.
+      if (merged) {
         setGpuSettings(prev => {
           const synced = {
             ...prev,
-            ...(d.gpuProfile !== undefined ? { gpuProfile: d.gpuProfile } : {}),
-            ...(d.enableUpscale !== undefined ? { enableUpscale: d.enableUpscale } : {}),
-            ...(d.enableBackdropBlur !== undefined ? { enableBackdropBlur: d.enableBackdropBlur } : {}),
-            ...(d.mpvProfile !== undefined ? { mpvProfile: d.mpvProfile } : {})
+            ...(merged.gpuProfile !== undefined ? { gpuProfile: merged.gpuProfile } : {}),
+            ...(merged.enableUpscale !== undefined ? { enableUpscale: merged.enableUpscale } : {}),
+            ...(merged.enableBackdropBlur !== undefined ? { enableBackdropBlur: merged.enableBackdropBlur } : {}),
+            ...(merged.mpvProfile !== undefined ? { mpvProfile: merged.mpvProfile } : {})
           };
           try {
             localStorage.setItem('aniflix_gpu_settings', JSON.stringify(synced));
@@ -2390,6 +2590,30 @@ function hasHomeCache() {
         <p>AniFlix • Powered by AllAnime (ani-cli), 5dm, Bahamut, yt-dlp, aria2c, and AniList</p>
       </footer>
 
+      {/* Backend reconnect / offline toast (header/status transitions from the desktop shell) */}
+      {backendToast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className={`fixed bottom-5 right-5 z-[70] max-w-[min(360px,90vw)] flex items-start gap-2.5 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold shadow-2xl backdrop-blur-md ${
+            backendToast.tone === 'warn'
+              ? 'bg-amber-950/90 border-amber-600/60 text-amber-200'
+              : 'bg-emerald-950/90 border-emerald-600/60 text-emerald-200'
+          }`}
+        >
+          <span className={`mt-0.5 w-2 h-2 rounded-full shrink-0 ${backendToast.tone === 'warn' ? 'bg-amber-400' : 'bg-emerald-400'}`} aria-hidden="true" />
+          <span className="leading-relaxed">{backendToast.message}</span>
+          <button
+            type="button"
+            onClick={() => setBackendToast(null)}
+            className="ml-1 p-0.5 rounded opacity-70 hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+            aria-label={currentLang.startsWith('zh') ? '關閉通知' : 'Dismiss'}
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Modals & Overlays */}
       {pendingRoute && (
         <div className="fixed inset-0 z-50 bg-[#0d0d11]/95 flex flex-col items-center justify-center gap-3 text-zinc-300">
@@ -2455,6 +2679,8 @@ function hasHomeCache() {
             currentLang={currentLang}
             gpuSettings={gpuSettings}
             onUpdateGpuSettings={handleSaveSettings}
+            appSettings={appSettings}
+            onUpdateAppSettings={handleUpdateAppSettings}
             t={t}
           />
         )}
@@ -2491,6 +2717,8 @@ function hasHomeCache() {
             serverInfo={serverInfo}
             trendingCount={filteredTrending.length}
             activeDownloadsCount={downloadTasks.length}
+            appSettings={appSettings}
+            onUpdateAppSettings={handleUpdateAppSettings}
             uiScale={uiScale}
             onUpdateUiScale={handleUpdateUiScale}
             theme={theme}

@@ -11,6 +11,14 @@ const TOOLS = [
   { name: 'mpv', scoopSubdir: 'mpv', versionArg: '--version', critical: false, purpose: '外部桌面硬解播放器（僅桌面版選配）', desktopOnly: true }
 ];
 
+// Scoop app id <-> command name used by the update / remove scripts.
+const WINDOWS_TOOL_PAIRS = [
+  { scoop: 'yt-dlp', command: 'yt-dlp', winget: 'yt-dlp.yt-dlp' },
+  { scoop: 'ffmpeg', command: 'ffmpeg', winget: 'Gyan.FFmpeg' },
+  { scoop: 'aria2', command: 'aria2c', winget: 'aria2.aria2' },
+  { scoop: 'mpv', command: 'mpv', winget: null }
+];
+
 export const isContainerEnvironment = () => {
   // Never report container on a native Windows OS host
   if (process.platform === 'win32') return false;
@@ -21,6 +29,12 @@ export const isContainerEnvironment = () => {
     process.env.ANIFLIX_DATA_DIR === '/data'
   );
 };
+
+// Emit the generated PowerShell / shell script instead of spawning anything. Used by the
+// Settings UI (and tests) to inspect the exact installer command before running it.
+export const ENV_DRY_RUN = ['1', 'true', 'yes'].includes(
+  String(process.env.ANIFLIX_ENV_DRY_RUN || '').toLowerCase()
+);
 
 /**
  * Dynamically locate any binary across user Scoop directory, local bin folder, system PATH,
@@ -93,10 +107,10 @@ function getVersion(binaryPath, versionArg = '--version') {
     }
 
     const execCmd = binaryPath.includes(' ') ? `"${binaryPath}"` : binaryPath;
-    const stdout = execSync(`${execCmd} ${versionArg}`, { 
-      encoding: 'utf-8', 
+    const stdout = execSync(`${execCmd} ${versionArg}`, {
+      encoding: 'utf-8',
       timeout: 2500,
-      stdio: ['ignore', 'pipe', 'ignore'] 
+      stdio: ['ignore', 'pipe', 'ignore']
     });
     const firstLine = stdout.trim().split(/\r?\n/)[0];
     return firstLine ? firstLine.replace(/^[a-zA-Z0-9_\-\s]+version\s*/i, '').trim().slice(0, 50) : 'Available';
@@ -168,74 +182,279 @@ export function getEnvironmentStatus() {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Script builders
+//
+// Every script is generated as a plain string so the SSE routes can send the exact command
+// to the UI (initial `{ command }` event) and the console footer can offer 複製指令.
+// PowerShell notes:
+//   * PATH is rebuilt from Machine + User scopes and the Scoop shims folder is prepended,
+//     so tools installed in this session become visible immediately.
+//   * Scoop is only invoked after a Get-Command / Test-Path check (calling a missing
+//     command aborts the whole run under some execution policies).
+//   * `https://get.scoop.sh` is the official installer (the old get.scoop.it domain 404s).
+// ---------------------------------------------------------------------------
+
+const PS_PREAMBLE = `$OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+
+function Update-AniFlixPath {
+  $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+  $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+  $scoopShims = Join-Path (Join-Path $env:USERPROFILE 'scoop') 'shims'
+  $env:Path = (@($scoopShims, $userPath, $machinePath) | Where-Object { $_ -and $_.Trim() }) -join ';'
+}
+
+Update-AniFlixPath
+$scoopShims = Join-Path (Join-Path $env:USERPROFILE 'scoop') 'shims'
+$scoopShim = Join-Path $scoopShims 'scoop.cmd'
+function Test-AniFlixScoop {
+  return ($null -ne (Get-Command scoop -ErrorAction SilentlyContinue)) -or (Test-Path $scoopShim)
+}
+
+try {
+  Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+} catch {
+  Write-Host ">>> ExecutionPolicy notice: $($_.Exception.Message)"
+}
+`;
+
+function psToolPairsArray() {
+  const rows = WINDOWS_TOOL_PAIRS
+    .map(t => `  @{ Scoop = '${t.scoop}'; Command = '${t.command}' }`)
+    .join(',\n');
+  return `@(\n${rows}\n)`;
+}
+
+export function buildWindowsInstallScript() {
+  const wingetRows = WINDOWS_TOOL_PAIRS
+    .filter(t => t.winget)
+    .map(t => `  @{ Command = '${t.command}'; Id = '${t.winget}' }`)
+    .join(',\n');
+
+  return `${PS_PREAMBLE}
+Write-Host '>>> Initializing Windows plugin environment (AniFlix)...'
+
+# 1. Scoop: only bootstrap when it is genuinely missing.
+if (-not (Test-AniFlixScoop)) {
+  Write-Host '>>> Scoop not found; bootstrapping from https://get.scoop.sh ...'
+  try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+    Invoke-RestMethod -Uri 'https://get.scoop.sh' -UseBasicParsing | Invoke-Expression
+  } catch {
+    Write-Host ">>> Scoop bootstrap failed: $($_.Exception.Message)"
+  }
+  Update-AniFlixPath
+}
+
+# 2. Git is required before adding the extras bucket, then install the optional tools.
+if (Test-AniFlixScoop) {
+  if ($null -eq (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Host '>>> Installing Git via Scoop (required for buckets)...'
+    scoop install git 2>&1
+    Update-AniFlixPath
+  }
+  Write-Host '>>> Ensuring the Scoop extras bucket...'
+  scoop bucket add extras 2>&1
+  foreach ($tool in @('yt-dlp', 'ffmpeg', 'aria2', 'mpv')) {
+    Write-Host ">>> Installing $tool via Scoop..."
+    scoop install $tool 2>&1
+    Update-AniFlixPath
+  }
+} else {
+  Write-Host '>>> Scoop is unavailable; trying the winget fallback.'
+}
+
+# 3. winget fallback for whatever Scoop could not install.
+$wingetPackages = @(
+${wingetRows}
+)
+$hasWinget = $null -ne (Get-Command winget -ErrorAction SilentlyContinue)
+foreach ($package in $wingetPackages) {
+  if ($null -ne (Get-Command $package.Command -ErrorAction SilentlyContinue)) { continue }
+  if (-not $hasWinget) {
+    Write-Host ">>> $($package.Command) is missing and winget is unavailable."
+    continue
+  }
+  Write-Host ">>> Installing $($package.Command) via winget ($($package.Id))..."
+  winget install --id $package.Id -e --accept-source-agreements --accept-package-agreements 2>&1
+  Update-AniFlixPath
+}
+
+# 4. Verify every tool; a run that installed nothing is a failure.
+$tools = @(
+  @{ Command = 'yt-dlp'; Label = 'yt-dlp' },
+  @{ Command = 'ffmpeg'; Label = 'ffmpeg' },
+  @{ Command = 'aria2c'; Label = 'aria2' },
+  @{ Command = 'mpv'; Label = 'mpv' }
+)
+$installed = 0
+foreach ($tool in $tools) {
+  $cmd = Get-Command $tool.Command -ErrorAction SilentlyContinue
+  if ($null -ne $cmd) {
+    $installed++
+    Write-Host "[OK] $($tool.Label) -> $($cmd.Source)"
+  } else {
+    Write-Host "[MISSING] $($tool.Label)"
+  }
+}
+if ($installed -eq 0) {
+  Write-Host '>>> No optional tools could be installed. The built-in HTML5 player still works.'
+  exit 1
+}
+Write-Host ">>> Environment ready ($installed/4 optional tools installed)."
+exit 0
+`;
+}
+
+export function buildWindowsUpdateScript() {
+  return `${PS_PREAMBLE}
+$hasScoop = Test-AniFlixScoop
+$tools = ${psToolPairsArray()}
+$hasAnyTool = $false
+foreach ($tool in $tools) {
+  if ($null -ne (Get-Command $tool.Command -ErrorAction SilentlyContinue)) { $hasAnyTool = $true }
+}
+
+if (-not $hasScoop -and -not $hasAnyTool) {
+  Write-Host '[Status] No external video plugins or Scoop package manager installed.'
+  Write-Host '[Notice] Video plugins (yt-dlp, ffmpeg, mpv, aria2c) are purely optional.'
+  Write-Host '[Notice] AniFlix natively streams all anime via built-in web playback and does not require external plugins.'
+  Write-Host '>>> Nothing to update. System is ready!'
+  exit 0
+}
+
+if ($hasScoop) {
+  Write-Host '>>> Running Scoop update...'
+  scoop update 2>&1
+  foreach ($tool in $tools) {
+    if ($null -ne (Get-Command $tool.Command -ErrorAction SilentlyContinue)) {
+      Write-Host ">>> Updating $($tool.Scoop)..."
+      scoop update $tool.Scoop 2>&1
+    }
+  }
+  Update-AniFlixPath
+} else {
+  Write-Host '>>> Scoop is not installed; skipping Scoop package updates.'
+}
+
+if ($null -ne (Get-Command yt-dlp -ErrorAction SilentlyContinue)) {
+  Write-Host '>>> Ensuring yt-dlp is latest...'
+  yt-dlp -U 2>&1
+}
+
+$updated = 0
+foreach ($tool in $tools) {
+  $cmd = Get-Command $tool.Command -ErrorAction SilentlyContinue
+  if ($null -ne $cmd) {
+    $updated++
+    Write-Host "[OK] $($tool.Scoop) -> $($cmd.Source)"
+  }
+}
+Write-Host ">>> All installed plugins updated ($updated tools present)."
+exit 0
+`;
+}
+
+export function buildWindowsRemoveScript() {
+  const binDir = path.join(process.cwd(), 'bin').replace(/\\/g, '/');
+
+  return `${PS_PREAMBLE}
+$hasScoop = Test-AniFlixScoop
+$tools = ${psToolPairsArray()}
+
+if ($hasScoop) {
+  foreach ($tool in $tools) {
+    if ($null -ne (Get-Command $tool.Command -ErrorAction SilentlyContinue)) {
+      Write-Host ">>> Removing $($tool.Scoop) via Scoop..."
+      scoop uninstall $tool.Scoop 2>&1
+    } else {
+      Write-Host ">>> $($tool.Scoop) is not installed; skipping."
+    }
+  }
+} else {
+  Write-Host '>>> Scoop is not installed; no Scoop plugins to remove.'
+}
+
+$binDir = '${binDir}'
+if (Test-Path -LiteralPath $binDir) {
+  Write-Host '>>> Cleaning local bin directory...'
+  Remove-Item -LiteralPath $binDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+Write-Host '>>> Optional plugins removed or cleaned up.'
+Write-Host '>>> AniFlix will continue to stream anime using the built-in HTML5 player.'
+exit 0
+`;
+}
+
+export function buildContainerScript(action = 'install') {
+  if (action === 'remove') {
+    return 'echo "Container plugins are managed by the image; nothing to remove."';
+  }
+  if (action === 'update') {
+    return [
+      'curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || true',
+      'yt-dlp --version 2>&1 || true',
+      'which yt-dlp ffmpeg aria2c 2>&1 || true'
+    ].join(' && ');
+  }
+  return [
+    'curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || true',
+    'echo ">>> Checking installed tools:"',
+    'which yt-dlp ffmpeg aria2c 2>&1 || true',
+    'yt-dlp --version 2>&1 || true'
+  ].join(' && ');
+}
+
 /**
- * 1-Click Install optional download / external-player tools via PowerShell & Scoop (or Linux/Docker)
+ * The exact command the server would execute for an action, for the SSE `{ command }` event
+ * and the "複製指令" console button.
+ */
+export function getEnvironmentCommand(action = 'install') {
+  const normalized = ['install', 'update', 'remove'].includes(action) ? action : 'install';
+  if (process.platform !== 'win32' || isContainerEnvironment()) {
+    return buildContainerScript(normalized);
+  }
+  if (normalized === 'update') return buildWindowsUpdateScript();
+  if (normalized === 'remove') return buildWindowsRemoveScript();
+  return buildWindowsInstallScript();
+}
+
+/**
+ * 1-Click Install optional download / external-player tools via PowerShell & Scoop
+ * (with a winget fallback), or via a shell script inside a Linux / Docker container.
  */
 export function installAllPlugins(onProgress) {
+  const command = getEnvironmentCommand('install');
+
+  if (ENV_DRY_RUN) {
+    onProgress(`[DRY RUN] ANIFLIX_ENV_DRY_RUN=1 — script generated but not executed.\n\n${command}\n`);
+    return Promise.resolve({ success: true, dryRun: true, command });
+  }
+
   return new Promise((resolve, reject) => {
     if (process.platform !== 'win32' || isContainerEnvironment()) {
       onProgress('📦 偵測到 Linux / Docker 容器環境，正在檢查並安裝選配下載組件 (yt-dlp)...\n');
-      const installCmd = [
-        'curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || true',
-        'echo ">>> Checking installed tools:"',
-        'which yt-dlp ffmpeg aria2c 2>&1 || true',
-        'yt-dlp --version 2>&1 || true'
-      ].join(' && ');
-      const proc = spawn('sh', ['-c', installCmd]);
+      const proc = spawn('sh', ['-c', command]);
       proc.stdout.on('data', data => onProgress(data.toString()));
       proc.stderr.on('data', data => onProgress(data.toString()));
       proc.on('close', code => {
         onProgress(`\n✅ 容器環境組件安裝/檢查完成 (狀態碼: ${code})。\n`);
-        resolve({ success: true, code });
+        resolve({ success: true, code, command });
       });
       proc.on('error', err => {
         onProgress(`\n⚠️ 容器命令執行錯誤: ${err.message}\n`);
-        resolve({ success: false, error: err.message });
+        resolve({ success: false, error: err.message, command });
       });
       return;
     }
 
     onProgress('🔍 Checking PowerShell environment & Scoop installation...\n');
 
-    const home = os.homedir();
-    const scoopPath = path.join(home, 'scoop');
-
-    const installScript = `
-$OutputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Continue'
-Write-Host ">>> Initializing Windows Plugin Environment Setup..."
-
-# 1. Enable script execution for CurrentUser
-Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
-
-# 2. Check or install Scoop
-if (!(Get-Command scoop -ErrorAction SilentlyContinue) -and !(Test-Path "${path.join(home, 'scoop', 'shims', 'scoop.ps1').replace(/\\/g, '\\\\')}")) {
-  Write-Host ">>> Installing Scoop package manager to $env:USERPROFILE\\scoop..."
-  [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-  Invoke-RestMethod -Uri https://get.scoop.it | Invoke-Expression
-} else {
-  Write-Host ">>> Scoop is already installed."
-}
-
-# Add scoop shims to current process PATH
-$env:PATH = "${path.join(home, 'scoop', 'shims').replace(/\\/g, '\\\\')};" + $env:PATH
-
-# 3. Add extras bucket for mpv and tools
-Write-Host ">>> Ensuring Scoop buckets are configured..."
-scoop bucket add extras 2>$null
-
-# 4. Install optional batch download & desktop player tools
-$toolsToInstall = @("yt-dlp", "ffmpeg", "aria2", "mpv")
-foreach ($t in $toolsToInstall) {
-  Write-Host ">>> Installing $t via Scoop..."
-  scoop install $t
-}
-
-Write-Host ">>> Setup completed successfully!"
-`;
-
-    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', installScript], {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
       windowsHide: true
     });
 
@@ -250,10 +469,10 @@ Write-Host ">>> Setup completed successfully!"
     ps.on('close', (code) => {
       if (code === 0) {
         onProgress('\n🎉 All video plugins have been installed and configured!\n');
-        resolve({ success: true, code });
+        resolve({ success: true, code, command });
       } else {
-        onProgress(`\n⚠️ Installation finished with exit code ${code}.\n`);
-        resolve({ success: code === 0, code });
+        onProgress(`\n⚠️ Installation finished with exit code ${code} (no tools installed).\n`);
+        resolve({ success: false, code, command });
       }
     });
 
@@ -268,67 +487,33 @@ Write-Host ">>> Setup completed successfully!"
  * 1-Click Update all plugins (Scoop packages + yt-dlp)
  */
 export function updateAllPlugins(onProgress) {
+  const command = getEnvironmentCommand('update');
+
+  if (ENV_DRY_RUN) {
+    onProgress(`[DRY RUN] ANIFLIX_ENV_DRY_RUN=1 — script generated but not executed.\n\n${command}\n`);
+    return Promise.resolve({ success: true, dryRun: true, command });
+  }
+
   return new Promise((resolve, reject) => {
     if (process.platform !== 'win32' || isContainerEnvironment()) {
       onProgress('🔄 正在更新 Docker / Linux 容器內的下載組件 (yt-dlp)...\n');
-      const updateCmd = [
-        'curl -sL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp && chmod a+rx /usr/local/bin/yt-dlp || true',
-        'yt-dlp --version 2>&1 || true'
-      ].join(' && ');
-      const proc = spawn('sh', ['-c', updateCmd]);
+      const proc = spawn('sh', ['-c', command]);
       proc.stdout.on('data', (data) => onProgress(data.toString()));
       proc.stderr.on('data', (data) => onProgress(data.toString()));
       proc.on('close', (code) => {
         onProgress(`\n✅ 容器組件更新完成 (狀態碼: ${code})。\n`);
-        resolve({ success: true });
+        resolve({ success: true, code, command });
       });
       proc.on('error', (err) => {
         onProgress(`\n⚠️ 容器更新命令執行錯誤: ${err.message}\n`);
-        resolve({ success: false, error: err.message });
+        resolve({ success: false, error: err.message, command });
       });
       return;
     }
 
     onProgress('🔄 Updating video plugins to the latest releases...\n');
 
-    const home = os.homedir();
-    const updateScript = `
-$OutputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Continue'
-
-$scoopShim = "${path.join(home, 'scoop', 'shims').replace(/\\/g, '\\\\')}"
-if (Test-Path $scoopShim) {
-  $env:PATH = "$scoopShim;" + $env:PATH
-}
-
-$hasScoop = (Get-Command scoop -ErrorAction SilentlyContinue) -ne $null -or (Test-Path "${path.join(home, 'scoop', 'shims', 'scoop.ps1').replace(/\\/g, '\\\\')}")
-$hasYtDlp = (Get-Command yt-dlp -ErrorAction SilentlyContinue) -ne $null
-
-if (!$hasScoop -and !$hasYtDlp) {
-  Write-Host "[Status] No external video plugins or Scoop package manager installed."
-  Write-Host "[Notice] Video plugins (yt-dlp, ffmpeg, mpv, aria2c) are purely optional."
-  Write-Host "[Notice] AniFlix natively streams all anime via built-in web playback and does not require external plugins."
-  Write-Host ">>> Nothing to update. System is ready!"
-  exit 0
-}
-
-if ($hasScoop) {
-  Write-Host ">>> Running Scoop update..."
-  scoop update
-  Write-Host ">>> Updating installed Scoop apps..."
-  scoop update *
-}
-
-if ($hasYtDlp) {
-  Write-Host ">>> Ensuring yt-dlp is latest..."
-  yt-dlp -U
-}
-
-Write-Host ">>> All installed plugins updated!"
-`;
-
-    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', updateScript], {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
       windowsHide: true
     });
 
@@ -337,7 +522,7 @@ Write-Host ">>> All installed plugins updated!"
 
     ps.on('close', (code) => {
       onProgress(`\n✅ Plugin update finished (exit code ${code}).\n`);
-      resolve({ success: code === 0 });
+      resolve({ success: code === 0, code, command });
     });
 
     ps.on('error', (err) => {
@@ -351,41 +536,23 @@ Write-Host ">>> All installed plugins updated!"
  * Remove / Clean up optional plugins
  */
 export function removePlugins(onProgress) {
+  const command = getEnvironmentCommand('remove');
+
+  if (ENV_DRY_RUN) {
+    onProgress(`[DRY RUN] ANIFLIX_ENV_DRY_RUN=1 — script generated but not executed.\n\n${command}\n`);
+    return Promise.resolve({ success: true, dryRun: true, command });
+  }
+
   return new Promise((resolve) => {
     onProgress('🧹 Checking and removing optional video plugins...\n');
-    const home = os.homedir();
-    const removeScript = `
-$OutputEncoding = [System.Text.Encoding]::UTF8
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ErrorActionPreference = 'Continue'
 
-$scoopShim = "${path.join(home, 'scoop', 'shims').replace(/\\/g, '\\\\')}"
-if (Test-Path $scoopShim) {
-  $env:PATH = "$scoopShim;" + $env:PATH
-}
+    if (process.platform !== 'win32' || isContainerEnvironment()) {
+      onProgress(`\n✅ 容器環境無需移除組件: ${command}\n`);
+      resolve({ success: true, command });
+      return;
+    }
 
-$hasScoop = (Get-Command scoop -ErrorAction SilentlyContinue) -ne $null -or (Test-Path "${path.join(home, 'scoop', 'shims', 'scoop.ps1').replace(/\\/g, '\\\\')}")
-if ($hasScoop) {
-  $tools = @("aria2", "mpv", "ffmpeg", "yt-dlp")
-  foreach ($t in $tools) {
-    Write-Host ">>> Checking $t in Scoop..."
-    scoop uninstall $t 2>&1
-  }
-} else {
-  Write-Host ">>> Scoop is not installed; no Scoop plugins to remove."
-}
-
-$binDir = "${path.join(process.cwd(), 'bin').replace(/\\/g, '\\\\')}"
-if (Test-Path $binDir) {
-  Write-Host ">>> Cleaning local bin directory..."
-  Remove-Item -Path "$binDir\\*" -Force -Recurse -ErrorAction SilentlyContinue
-}
-
-Write-Host ">>> Optional plugins removed or cleaned up."
-Write-Host ">>> AniFlix will continue to stream anime using the built-in HTML5 player."
-`;
-
-    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', removeScript], {
+    const ps = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
       windowsHide: true
     });
 
@@ -394,12 +561,12 @@ Write-Host ">>> AniFlix will continue to stream anime using the built-in HTML5 p
 
     ps.on('close', (code) => {
       onProgress(`\n✅ Optional plugins cleanup finished (exit code ${code}).\n`);
-      resolve({ success: true, code });
+      resolve({ success: true, code, command });
     });
 
     ps.on('error', (err) => {
       onProgress(`\n⚠️ Notice: ${err.message}\n`);
-      resolve({ success: true });
+      resolve({ success: true, command });
     });
   });
 }
@@ -433,10 +600,10 @@ function isNewerVersion(latest, current) {
 export async function checkAppUpdate() {
   const currentVersion = APP_VERSION;
   const repo = process.env.ANIFLIX_GITHUB_REPO || 'Mangotimmy/ani_gui';
-  
+
   try {
     const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-      headers: { 
+      headers: {
         'User-Agent': 'AniFlix-Desktop/2.0.4',
         'Accept': 'application/vnd.github.v3+json'
       }
