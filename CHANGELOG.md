@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.13.0 (2026-11-30)
+
+* Release v2.13.0
+
+
+## 2.12.0 (2026-11-30)
+
+* feat(release): v2.11.0 — new features & improvements (0f5931e)
+
+
 ## 2.11.0 (2026-11-30)
 
 * Release v2.11.0
