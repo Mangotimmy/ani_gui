@@ -25,7 +25,6 @@ import SettingsCategoryPane from './settings/SettingsCategoryPane.jsx';
 import {
   SETTING_KEYS,
   SETTING_META,
-  SETTING_CATEGORIES,
   CRITICAL_DEFAULTS,
   loadAppSettings,
   saveAppSettings,
@@ -33,8 +32,12 @@ import {
   buildSettingsExport,
   parseSettingsExport,
   getCategoryById,
-  getCategoryKeys
+  getCategoryKeys,
+  getVisibleSettingKeys,
+  getVisibleCategories,
+  getHiddenSettingLabels
 } from '../utils/appSettings.js';
+import { RUNTIME_MODES, getRuntimeModeMeta, isDesktopMode } from '../utils/deployment.js';
 
 const I18N = {
   'zh-TW': {
@@ -385,6 +388,7 @@ export default function SettingsModal({
   onUpdateGpuSettings,
   initialTab = 'content',
   serverInfo = { isContainer: false, platform: 'win32' },
+  runtimeMode = RUNTIME_MODES.DETECTING,
   trendingCount = 0,
   activeDownloadsCount = 0,
   appSettings: appSettingsProp = null,
@@ -422,7 +426,36 @@ export default function SettingsModal({
   const [folderPresets, setFolderPresets] = useState([]);
   const [isPickingFolder, setIsPickingFolder] = useState(false);
   const [selectedFolderNotice, setSelectedFolderNotice] = useState('');
-  const isElectron = platformInfo.isElectron || Boolean(sysInfo?.isElectron);
+  const desktopShell = Boolean(
+    (typeof window !== 'undefined' && window.aniflixDesktop?.isDesktop) ||
+    platformInfo.isElectron
+  );
+  // The App is the source of truth; this fallback keeps the modal usable in tests and if it
+  // is mounted without the prop. A browser is always web-server; a desktop shell waits for
+  // /api/system/info before deciding local vs remote.
+  const resolvedRuntimeMode = runtimeMode !== RUNTIME_MODES.DETECTING
+    ? runtimeMode
+    : (!desktopShell
+      ? RUNTIME_MODES.WEB_SERVER
+      : (sysInfo
+        ? (sysInfo.isElectron ? RUNTIME_MODES.DESKTOP_LOCAL : RUNTIME_MODES.DESKTOP_REMOTE)
+        : RUNTIME_MODES.DETECTING));
+  const isDesktopLocal = resolvedRuntimeMode === RUNTIME_MODES.DESKTOP_LOCAL;
+  const isDesktopRuntime = isDesktopMode(resolvedRuntimeMode);
+  const modeMeta = getRuntimeModeMeta(resolvedRuntimeMode, currentLang);
+  const visibleSettingKeys = useMemo(
+    () => getVisibleSettingKeys(resolvedRuntimeMode),
+    [resolvedRuntimeMode]
+  );
+  const visibleCategories = useMemo(
+    () => getVisibleCategories(resolvedRuntimeMode),
+    [resolvedRuntimeMode]
+  );
+  const hiddenSettingLabels = useMemo(
+    () => getHiddenSettingLabels(resolvedRuntimeMode),
+    [resolvedRuntimeMode]
+  );
+  const hiddenSettingCount = hiddenSettingLabels.length;
 
   const [cacheStats, setCacheStats] = useState({ videoMb: 0, videoCount: 0, imageMb: 0, imageCount: 0, totalMb: 0 });
   const [isClearingCache, setIsClearingCache] = useState(false);
@@ -614,7 +647,7 @@ export default function SettingsModal({
     pendingPatchRef.current = {};
     if (!patch || Object.keys(patch).length === 0) return;
     try {
-      const merged = await saveAppSettings(patch);
+      const merged = await saveAppSettings(patch, { mode: resolvedRuntimeMode });
       setSettings(prev => ({ ...(prev || {}), ...merged }));
       onUpdateAppSettings?.(merged, { persisted: true });
       flashSaved();
@@ -647,7 +680,7 @@ export default function SettingsModal({
   // Persist non-63 legacy keys (enabledSources / embed template / cookie / GPU profile).
   const saveLegacySettings = async (patch) => {
     try {
-      const merged = await saveAppSettings(patch);
+      const merged = await saveAppSettings(patch, { mode: resolvedRuntimeMode });
       setSettings(prev => ({ ...(prev || {}), ...merged }));
       onUpdateAppSettings?.(merged, { persisted: true });
       setLegacySaved(true);
@@ -951,8 +984,8 @@ export default function SettingsModal({
         const content = evt.target?.result;
         let ok = false;
         if (typeof content === 'string') {
-          if (content.trim().startsWith('<')) ok = restoreFromXml(content);
-          else ok = restoreFromJson(JSON.parse(content));
+          if (content.trim().startsWith('<')) ok = restoreFromXml(content, { mode: resolvedRuntimeMode });
+          else ok = restoreFromJson(JSON.parse(content), { mode: resolvedRuntimeMode });
         }
         setBackupStatus(ok
           ? { type: 'success', message: txt.importSuccess }
@@ -966,7 +999,7 @@ export default function SettingsModal({
   };
 
   const handleExportSettings = () => {
-    const payload = buildSettingsExport(settings);
+    const payload = buildSettingsExport(settings, { mode: resolvedRuntimeMode });
     const dateStr = new Date().toISOString().split('T')[0];
     downloadBackupFile(JSON.stringify(payload, null, 2), `aniflix_settings_${dateStr}.json`, 'application/json');
   };
@@ -978,12 +1011,12 @@ export default function SettingsModal({
     reader.onload = async (evt) => {
       try {
         const parsed = JSON.parse(evt.target?.result);
-        const patch = parseSettingsExport(parsed);
+        const patch = parseSettingsExport(parsed, { mode: resolvedRuntimeMode });
         if (!patch) {
           setBackupStatus({ type: 'error', message: txt.importSettingsFail });
           return;
         }
-        const merged = await saveAppSettings(patch);
+        const merged = await saveAppSettings(patch, { mode: resolvedRuntimeMode });
         setSettings(merged);
         onUpdateAppSettings?.(merged, { persisted: true });
         setBackupStatus({ type: 'success', message: txt.importSettingsOk });
@@ -1023,9 +1056,21 @@ export default function SettingsModal({
     }
 
     try {
-      const merged = await resetAppSettings(scope === 'all' ? null : keys);
+      const merged = await resetAppSettings(scope === 'all' ? null : keys, { mode: resolvedRuntimeMode });
       setSettings(merged);
       onUpdateAppSettings?.(merged, { persisted: true });
+
+      // Legacy GPU values are not part of the 63-key response. Reset their local UI state
+      // explicitly (desktop-remote cannot read them back from the remote /api/settings).
+      const resetGpu = scope === 'all' || (Array.isArray(keys) && keys.some(key => (
+        key === 'gpuProfile' || key === 'enableUpscale' || key === 'enableBackdropBlur'
+      )));
+      if (isDesktopRuntime && resetGpu) {
+        setGpuProfile('standard');
+        setEnableUpscale(false);
+        setEnableBackdropBlur(true);
+      }
+
       // Re-sync the legacy toggles that were reset on the server.
       try {
         const res = await fetch('/api/settings');
@@ -1037,9 +1082,11 @@ export default function SettingsModal({
           }
           if (typeof data.enableWebEmbedFallback === 'boolean') setEnableWebEmbedFallback(data.enableWebEmbedFallback);
           if (typeof data.customEmbedTemplate === 'string') setCustomEmbedTemplate(data.customEmbedTemplate);
-          if (data.gpuProfile) setGpuProfile(data.gpuProfile);
-          if (data.enableUpscale !== undefined) setEnableUpscale(data.enableUpscale);
-          if (data.enableBackdropBlur !== undefined) setEnableBackdropBlur(data.enableBackdropBlur);
+          // GPU profile/upscale are local-client flags; only hydrate them from the local
+          // Electron backend. mpvProfile is a server-side playback option.
+          if (isDesktopLocal && data.gpuProfile) setGpuProfile(data.gpuProfile);
+          if (isDesktopLocal && data.enableUpscale !== undefined) setEnableUpscale(data.enableUpscale);
+          if (isDesktopLocal && data.enableBackdropBlur !== undefined) setEnableBackdropBlur(data.enableBackdropBlur);
           if (data.mpvProfile) setMpvProfile(data.mpvProfile);
         }
       } catch {}
@@ -1057,9 +1104,9 @@ export default function SettingsModal({
     if (!query) return null;
 
     const matches = [];
-    for (const category of SETTING_CATEGORIES) {
+    for (const category of visibleCategories) {
       for (const key of (category.keys || [])) {
-        if (!SETTING_KEYS.includes(key)) continue;
+        if (!SETTING_KEYS.includes(key) || !visibleSettingKeys.has(key)) continue;
         const meta = SETTING_META[key];
         const haystack = [
           key,
@@ -1074,16 +1121,16 @@ export default function SettingsModal({
       }
     }
     return matches;
-  }, [search, settings, lang]);
+  }, [search, settings, lang, visibleCategories, visibleSettingKeys]);
 
   const categoryCounts = useMemo(() => {
     const counts = {};
     const query = search.trim().toLowerCase();
     if (!query) return counts;
-    for (const category of SETTING_CATEGORIES) {
+    for (const category of visibleCategories) {
       let count = 0;
       for (const key of (category.keys || [])) {
-        if (!SETTING_KEYS.includes(key)) continue;
+        if (!SETTING_KEYS.includes(key) || !visibleSettingKeys.has(key)) continue;
         const meta = SETTING_META[key];
         const haystack = [key, meta?.label || '', meta?.labelEn || '', meta?.description || ''].join(' ').toLowerCase();
         if (haystack.includes(query)) count++;
@@ -1091,20 +1138,27 @@ export default function SettingsModal({
       counts[category.id] = count;
     }
     return counts;
-  }, [search]);
+  }, [search, visibleCategories, visibleSettingKeys]);
 
   const restartDirty = useMemo(
-    () => SETTING_KEYS.some(key => SETTING_META[key]?.restartRequired && settings[key] !== CRITICAL_DEFAULTS[key]),
-    [settings]
+    () => [...visibleSettingKeys].some(key => SETTING_META[key]?.restartRequired && settings[key] !== CRITICAL_DEFAULTS[key]),
+    [settings, visibleSettingKeys]
   );
 
-  const activeCat = getCategoryById(activeCategory);
+  const activeCat = getCategoryById(activeCategory, resolvedRuntimeMode);
   const activeFields = useMemo(() => {
     if (!activeCat || activeCat.utility) return [];
     return activeCat.keys
-      .filter(key => SETTING_KEYS.includes(key))
+      .filter(key => SETTING_KEYS.includes(key) && visibleSettingKeys.has(key))
       .map(key => ({ key, meta: SETTING_META[key], value: settings[key] }));
-  }, [activeCat, settings]);
+  }, [activeCat, settings, visibleSettingKeys]);
+
+  const hiddenInActiveCategory = useMemo(() => {
+    if (!activeCat || activeCat.utility) return [];
+    // activeCat.keys is already mode-filtered; compare against the unfiltered definition.
+    const original = getCategoryById(activeCategory);
+    return (original?.keys || []).filter(key => SETTING_KEYS.includes(key) && !visibleSettingKeys.has(key));
+  }, [activeCat, activeCategory, visibleSettingKeys]);
 
   if (!isOpen) return null;
 
@@ -1334,7 +1388,8 @@ export default function SettingsModal({
           compact={true}
           isContainer={envStatus?.isContainer ?? serverInfo?.isContainer}
           containerType={(envStatus?.platform || serverInfo?.platform) === 'linux' ? 'Linux Alpine / Synology NAS' : 'Windows Host'}
-          onScrollToPowerShell={handleScrollToPowerShell}
+          onScrollToPowerShell={!isDesktopLocal ? handleScrollToPowerShell : undefined}
+          runtimeMode={resolvedRuntimeMode}
           currentLang={currentLang}
           trendingCount={trendingCount}
           activeDownloadsCount={activeDownloadsCount}
@@ -1354,20 +1409,30 @@ export default function SettingsModal({
               <div>
                 <div className="flex items-center gap-2.5 flex-wrap">
                   <h4 className="text-sm font-bold text-white">
-                    {envStatus?.isContainer ? '🐳 Docker 容器化伺服器環境' : '💻 PC 本地桌面客戶端 (App) 環境'}
+                    {envStatus?.isContainer
+                      ? '🐳 Docker 容器化伺服器環境'
+                      : isDesktopLocal
+                        ? '💻 PC 本地桌面客戶端 (App) 環境'
+                        : isDesktopRuntime
+                          ? '🌐 遠端伺服器環境 (Remote Server)'
+                          : '🖥️ Web 伺服器模式 (Browser Client)'}
                   </h4>
                   <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
-                    envStatus?.isContainer
+                    envStatus?.isContainer || (!isDesktopRuntime)
                       ? 'bg-sky-900/40 border-sky-600/50 text-sky-300'
                       : 'bg-purple-900/40 border-purple-600/50 text-purple-300'
                   }`}>
-                    {envStatus?.isContainer ? 'Docker Server' : 'PC Desktop App'}
+                    {envStatus?.isContainer ? 'Docker Server' : isDesktopLocal ? 'PC Desktop App' : isDesktopRuntime ? 'Remote Server' : 'Web Server'}
                   </span>
                 </div>
                 <p className="text-xs text-zinc-400 mt-1 leading-relaxed">
                   {envStatus?.isContainer
                     ? '伺服器端正運行於 Docker 容器中 (Synology NAS / Linux)。負責影音抓取、轉發串流與批次下載。'
-                    : '本機桌面環境運行中。具備本地 Direct3D 11 / Intel QuickSync 硬體加速、MPV 外顯著色器與本機 Scoop 依賴。'}
+                    : isDesktopLocal
+                      ? '本機桌面環境運行中。具備本地 Direct3D 11 / Intel QuickSync 硬體加速、MPV 外顯著色器與本機 Scoop 依賴。'
+                      : isDesktopRuntime
+                        ? 'Electron 桌面客戶端連線遠端伺服器：GPU/Tray 屬本機，串流解析與下載由伺服器執行。'
+                        : '瀏覽器客戶端；桌面版專用設定已隱藏，串流解析與下載由伺服器執行。'}
                 </p>
               </div>
             </div>
@@ -1393,15 +1458,17 @@ export default function SettingsModal({
                   {pingLatency >= 0 ? `🟢 ${pingLatency} ms` : '🔴 連線逾時'}
                 </span>
               )}
-              <button
-                type="button"
-                onClick={handleOpenLogConsole}
-                className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-xs font-bold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
-                title="開啟開發人員除錯控制台 (F12 / Ctrl+Shift+I)"
-              >
-                <Terminal className="w-3.5 h-3.5 text-sky-400" />
-                <span>開啟除錯主控台 (F12)</span>
-              </button>
+              {isDesktopLocal && (
+                <button
+                  type="button"
+                  onClick={handleOpenLogConsole}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 text-xs font-bold transition-all focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-400"
+                  title="開啟開發人員除錯控制台 (F12 / Ctrl+Shift+I)"
+                >
+                  <Terminal className="w-3.5 h-3.5 text-sky-400" />
+                  <span>開啟除錯主控台 (F12)</span>
+                </button>
+              )}
               {logConsoleNotice && (
                 <span className="text-xs text-sky-300 font-bold bg-sky-950/60 border border-sky-800/50 px-2.5 py-1 rounded-lg">
                   {logConsoleNotice}
@@ -1425,10 +1492,12 @@ export default function SettingsModal({
             <div className="p-2.5 rounded-xl bg-zinc-950/60 border border-zinc-800/80">
               <span className="text-[11px] text-zinc-500 font-medium block">目前瀏覽端模式 (Client Mode)</span>
               <span className="text-xs font-mono font-bold text-zinc-100 mt-0.5 block truncate">
-                {isElectron ? '💻 Electron 原生桌面核心' : `📱 ${platformInfo.clientOS} · ${platformInfo.browserName}`}
+                {desktopShell
+                  ? (isDesktopLocal ? '💻 Electron 原生桌面核心 · 本機後端' : '💻 Electron 桌面客戶端 · 遠端後端')
+                  : `📱 ${platformInfo.clientOS} · ${platformInfo.browserName}`}
               </span>
               <span className="text-[10px] text-zinc-400 font-mono">
-                GPU 配置：{isElectron ? '已啟用硬體加速配置' : '純 Web 模式'}
+                GPU 配置：{isDesktopRuntime ? '由本機 Electron 旗標控制' : '瀏覽器原生 / 無桌面旗標'}
               </span>
             </div>
           </div>
@@ -1495,7 +1564,8 @@ export default function SettingsModal({
           </div>
         </Card>
 
-        {/* GPU profile card */}
+        {/* GPU profile card: Electron client flags only; hidden in the web/server build. */}
+        {isDesktopRuntime && (
         <Card>
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-2.5">
@@ -1615,6 +1685,7 @@ export default function SettingsModal({
             <span>{txt.restartNotice}</span>
           </div>
         </Card>
+        )}
 
         {/* Plugin status / installer */}
         <Card>
@@ -1669,7 +1740,7 @@ export default function SettingsModal({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 mt-3">
             {envStatus?.tools && Object.values(envStatus.tools)
-              .filter((tool) => !(tool.desktopOnly && !isElectron && !platformInfo.supportsLocalMpv))
+              .filter((tool) => !(tool.desktopOnly && !isDesktopLocal))
               .map((tool) => (
                 <div
                   key={tool.name}
@@ -1785,7 +1856,8 @@ export default function SettingsModal({
           )}
         </Card>
 
-        {/* PowerShell deployment snippets */}
+        {/* PowerShell deployment snippets: server-host only, hidden in local desktop mode. */}
+        {!isDesktopLocal && (
         <div
           ref={powershellSectionRef}
           id="powershell-deployment-section"
@@ -1850,6 +1922,7 @@ export default function SettingsModal({
             ))}
           </div>
         </div>
+        )}
       </div>
     </SettingsCategoryPane>
   );
@@ -1890,6 +1963,7 @@ export default function SettingsModal({
         )}
       </div>
 
+      {isDesktopLocal ? (
       <div className="flex flex-col sm:flex-row gap-2">
         <button
           type="button"
@@ -1909,6 +1983,11 @@ export default function SettingsModal({
           <span>{txt.openFolder}</span>
         </button>
       </div>
+      ) : (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-2 text-[11px] text-zinc-400 leading-relaxed">
+          Web / 遠端模式：請直接輸入伺服器上的下載目錄路徑。原生資料夾選擇器只會在桌面本機後端模式開啟。
+        </div>
+      )}
 
       {/* Mobile / web downloads browser */}
       <div className="p-3.5 bg-zinc-900/60 border border-zinc-800 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
@@ -2190,7 +2269,11 @@ export default function SettingsModal({
       onPickPath={handlePickPath}
       lang={lang}
       searchMode
-      emptyMessage="沒有符合的設定，試試其他關鍵字。"
+      emptyMessage={
+        hiddenSettingCount > 0
+          ? `沒有符合的設定；此模式已隱藏 ${hiddenSettingCount} 項桌面版/本機後端設定。`
+          : '沒有符合的設定，試試其他關鍵字。'
+      }
     />
   );
 
@@ -2200,6 +2283,18 @@ export default function SettingsModal({
     if (activeCategory === 'system') return renderSystemPane();
     if (activeCategory === 'backup') return renderBackupPane();
 
+    const hiddenLabels = hiddenInActiveCategory.map(key => SETTING_META[key]?.label || key);
+    const envHint = activeCategory === 'storage'
+      ? '（主機端：ANIFLIX_IMAGE_CACHE_BYTES / ANIFLIX_METADATA_TTL_HOURS / ANIFLIX_CACHE_DIR）'
+      : activeCategory === 'network'
+        ? '（主機端：ANIFLIX_PROXY_URL / ANIFLIX_ENABLE_DOH）'
+        : '';
+    const notice = hiddenLabels.length > 0
+      ? (lang === 'en'
+        ? `${hiddenLabels.length} setting(s) are hidden in this mode: ${hiddenLabels.join(', ')}. ${envHint}`
+        : `此模式已隱藏 ${hiddenLabels.length} 項：${hiddenLabels.join('、')}。${envHint}`)
+      : null;
+
     const isDownloads = activeCategory === 'downloads';
     return (
       <SettingsCategoryPane
@@ -2208,6 +2303,7 @@ export default function SettingsModal({
         description={activeCat.description}
         icon={ActiveIcon}
         fields={activeFields}
+        notice={notice}
         onChange={updateSetting}
         onPickPath={handlePickPath}
         lang={lang}
@@ -2226,7 +2322,7 @@ export default function SettingsModal({
         role="dialog"
         aria-modal="true"
         aria-labelledby="settings-modal-title"
-        className="w-[min(1180px,96vw)] h-[min(820px,94vh)] max-w-full bg-[#141414] rounded-3xl border border-zinc-800 shadow-2xl text-zinc-100 flex flex-col overflow-hidden animate-in fade-in zoom-in-95"
+        className="w-[min(1180px,calc(100vw-0.75rem))] h-[min(820px,calc(100dvh-0.75rem))] max-h-[calc(100dvh-0.75rem)] max-w-full bg-[#141414] rounded-3xl border border-zinc-800 shadow-2xl text-zinc-100 flex flex-col overflow-hidden animate-in fade-in zoom-in-95"
       >
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-3 sm:px-5 py-3 border-b border-zinc-800 shrink-0">
@@ -2235,6 +2331,25 @@ export default function SettingsModal({
             <h2 id="settings-modal-title" className="text-sm sm:text-base font-bold text-white truncate">
               {txt.title}
             </h2>
+            <span
+              title={modeMeta.description}
+              className={`hidden sm:inline-flex shrink-0 items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                modeMeta.tone === 'emerald'
+                  ? 'bg-emerald-950/40 text-emerald-300 border-emerald-700/50'
+                  : modeMeta.tone === 'purple'
+                    ? 'bg-purple-950/40 text-purple-300 border-purple-700/50'
+                    : modeMeta.tone === 'sky'
+                      ? 'bg-sky-950/40 text-sky-300 border-sky-700/50'
+                      : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+              }`}
+            >
+              {modeMeta.displayLabel}
+            </span>
+            {hiddenSettingCount > 0 && (
+              <span className="hidden md:inline shrink-0 text-[10px] text-zinc-500">
+                {lang === 'en' ? `Hidden: ${hiddenSettingCount}` : `已隱藏 ${hiddenSettingCount} 項`}
+              </span>
+            )}
             {savedFlash && (
               <span
                 role="status"
@@ -2260,10 +2375,20 @@ export default function SettingsModal({
           </button>
         </div>
 
+        {hiddenSettingCount > 0 && (
+          <div className="lg:hidden shrink-0 px-3 py-1.5 text-[10px] leading-relaxed text-zinc-400 bg-zinc-900/80 border-b border-zinc-800">
+            <span className="font-bold text-zinc-300">{modeMeta.displayLabel}</span>
+            {' · '}
+            {lang === 'en'
+              ? `${hiddenSettingCount} desktop-only settings are hidden in this mode.`
+              : `此模式已隱藏 ${hiddenSettingCount} 項不適用設定。`}
+          </div>
+        )}
+
         {/* Two-column body */}
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row">
           <SettingsSidebar
-            categories={SETTING_CATEGORIES}
+            categories={visibleCategories}
             activeId={activeCategory}
             onSelect={(id) => {
               setSearch('');
@@ -2277,7 +2402,7 @@ export default function SettingsModal({
           />
 
           <div className="flex-1 min-w-0 flex flex-col min-h-0">
-            {isLoadingSettings ? (
+            {isLoadingSettings || resolvedRuntimeMode === RUNTIME_MODES.DETECTING ? (
               <div className="flex-1 flex items-center justify-center gap-2 text-zinc-400 text-xs">
                 <RefreshCw className="w-4 h-4 animate-spin" />
                 <span>載入設定中…</span>
@@ -2295,7 +2420,7 @@ export default function SettingsModal({
             )}
 
             {/* Footer */}
-            <div className="shrink-0 border-t border-zinc-800 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
+            <div className="settings-safe-footer shrink-0 border-t border-zinc-800 px-3 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <span className="text-[11px] text-zinc-400 truncate">
                   {savedFlash ? <span className="text-emerald-400 font-bold">{txt.saved}</span> : txt.autoSave}

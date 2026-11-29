@@ -15,6 +15,12 @@ import { pickAnimeTitle } from '../utils/titles.js';
 import { ThumbnailImage } from './ThumbnailImage.jsx';
 import SubtitleOverlay from './player/SubtitleOverlay.jsx';
 import { createFsrUpscaler } from '../utils/fsrUpscaler.js';
+import {
+  MEDIA_KINDS,
+  resolveMediaKind,
+  resolvePlaybackEngine,
+  toAbsoluteStreamUrl
+} from '../utils/mediaType.js';
 
 
 const isTradZh = (lang = '') => {
@@ -508,6 +514,12 @@ export default function VideoPlayer({
   const [showSourceMenu, setShowSourceMenu] = useState(false);
   const [isEmbedSource, setIsEmbedSource] = useState(false);
   const [isMp4, setIsMp4] = useState(false);
+  const [mediaType, setMediaType] = useState('');
+  const mediaTypeRef = useRef('');
+  const [serverPlaybackUrl, setServerPlaybackUrl] = useState('');
+  const [needsUserGesture, setNeedsUserGesture] = useState(false);
+  const [fsrBackend, setFsrBackend] = useState('');
+  const [fsrNotice, setFsrNotice] = useState('');
   const [embedMeta, setEmbedMeta] = useState(null); // { watchUrl, videoId, channel, videoTitle }
   const [ytGeoBlocked, setYtGeoBlocked] = useState(false);
   const [errorDetails, setErrorDetails] = useState(null); // { reasonCode, statusCode, externalSearchUrl, attempts: [], playbackError }
@@ -855,6 +867,24 @@ export default function VideoPlayer({
     return url;
   };
 
+  // iOS Safari rejects play() if the async stream resolution outlived the opening tap.
+  // Surface a real "tap to play" overlay instead of silently showing a frozen frame.
+  const safePlay = useCallback((videoEl) => {
+    if (!videoEl) return;
+    try {
+      const promise = videoEl.play();
+      if (promise && typeof promise.catch === 'function') {
+        promise.catch((err) => {
+          if (err?.name === 'NotAllowedError') {
+            setNeedsUserGesture(true);
+            setIsPlaying(false);
+            setIsBuffering(false);
+          }
+        });
+      }
+    } catch {}
+  }, []);
+
   // Localized title as a ref: the resolver must not re-run just because the async
   // Chinese-title lookup finished (that used to restart playback a second after opening).
   const displayTitleRef = useRef(displayTitle);
@@ -895,6 +925,10 @@ export default function VideoPlayer({
     setCurrentQualityIndex(-1);
     setIsMp4(false);
     setIsEmbedSource(false);
+    mediaTypeRef.current = '';
+    setMediaType('');
+    setServerPlaybackUrl('');
+    setNeedsUserGesture(false);
 
     async function loadStream() {
       if (directStreamUrl) {
@@ -969,8 +1003,19 @@ export default function VideoPlayer({
             }
             // Display only — never feed the resolved source back into activeSource.
             setResolvedSource(streamRes.data.activeSource || '');
-            setIsEmbedSource(Boolean(streamRes.data.isEmbed));
-            setIsMp4(Boolean(streamRes.data.isMp4));
+            const resolvedType = String(streamRes.data.type || '').toLowerCase();
+            const resolvedKind = resolveMediaKind({
+              type: resolvedType,
+              isMp4: Boolean(streamRes.data.isMp4),
+              isEmbed: Boolean(streamRes.data.isEmbed),
+              rawUrl: raw,
+              proxiedUrl: proxied
+            });
+            setIsEmbedSource(resolvedKind === MEDIA_KINDS.EMBED || Boolean(streamRes.data.isEmbed));
+            setIsMp4(resolvedKind === MEDIA_KINDS.MP4);
+            mediaTypeRef.current = resolvedKind;
+            setMediaType(resolvedKind);
+            setServerPlaybackUrl(streamRes.data.playbackUrl || '');
             setEmbedMeta(streamRes.data.isEmbed ? {
               watchUrl: streamRes.data.watchUrl,
               videoId: streamRes.data.videoId,
@@ -1532,20 +1577,29 @@ export default function VideoPlayer({
     }
 
     const playable = toPlayableUrl(streamUrl, referer);
-    const isM3U8Stream = (rawStreamUrl && rawStreamUrl.includes('.m3u8')) || (streamUrl && streamUrl.includes('.m3u8'));
-    const isDirectMp4 = !isM3U8Stream && (isMp4 ||
-                        (rawStreamUrl && (rawStreamUrl.includes('.mp4') || rawStreamUrl.includes('api?c='))) ||
-                        (streamUrl && (streamUrl.includes('.mp4') || streamUrl.includes('api?c='))));
+    const playbackKind = mediaType || mediaTypeRef.current || resolveMediaKind({
+      isMp4,
+      rawUrl: rawStreamUrl,
+      proxiedUrl: streamUrl
+    });
+    const hlsSupported = Hls.isSupported();
+    const nativeHlsSupported = Boolean(video.canPlayType('application/vnd.apple.mpegurl'));
+    const engine = resolvePlaybackEngine({
+      kind: playbackKind,
+      proxied: playable.includes('/api/proxy'),
+      hlsSupported,
+      nativeHls: nativeHlsSupported
+    });
 
-    if (isDirectMp4) {
+    if (engine === 'native' || engine === 'native-hls') {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
       video.src = playable;
       setIsBuffering(false);
-      video.play().catch(() => setIsPlaying(false));
-    } else if (Hls.isSupported() && (playable.includes('.m3u8') || playable.includes('/api/proxy'))) {
+      safePlay(video);
+    } else if (engine === 'hls') {
       if (hlsRef.current) hlsRef.current.destroy();
 
       // Buffer budget comes from the app settings (defaults 30s forward / 15s back).
@@ -1606,7 +1660,7 @@ export default function VideoPlayer({
         applyPreferredAudioTrack(hls);
         // Some packs ship subtitles inside the manifest instead of sidecar files.
         mergeEmbeddedSubtitleTracks(hls);
-        video.play().catch(() => setIsPlaying(false));
+        safePlay(video);
       });
 
       if (Hls.Events.SUBTITLE_TRACKS_UPDATED) {
@@ -1692,13 +1746,10 @@ export default function VideoPlayer({
           }
         }
       });
-    } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      // Safari native HLS support
-      video.src = playable;
-      video.play().catch(() => setIsPlaying(false));
     } else {
+      // Unknown/custom URL: let the browser try it natively (Safari HLS included).
       video.src = playable;
-      video.play().catch(() => setIsPlaying(false));
+      safePlay(video);
     }
 
     return () => {
@@ -1712,7 +1763,7 @@ export default function VideoPlayer({
       try { video.srcObject = null; } catch {}
       try { video.load(); } catch {}
     };
-  }, [streamUrl, rawStreamUrl]);
+  }, [streamUrl, rawStreamUrl, mediaType]);
 
   // Setup Preview HLS instance for hover thumbnail seekbar
   useEffect(() => {
@@ -1737,10 +1788,8 @@ export default function VideoPlayer({
     setIsPreviewLoading(false);
     pendingPreviewSeekRef.current = null;
     const playable = toPlayableUrl(streamUrl, referer);
-    const isM3U8Stream = (rawStreamUrl && rawStreamUrl.includes('.m3u8')) || (streamUrl && streamUrl.includes('.m3u8'));
-    const isDirectMp4 = !isM3U8Stream && (isMp4 ||
-                        (rawStreamUrl && (rawStreamUrl.includes('.mp4') || rawStreamUrl.includes('api?c='))) ||
-                        (streamUrl && (streamUrl.includes('.mp4') || streamUrl.includes('api?c='))));
+    const previewKind = mediaType || mediaTypeRef.current || resolveMediaKind({ isMp4, rawUrl: rawStreamUrl, proxiedUrl: streamUrl });
+    const isDirectMp4 = previewKind === MEDIA_KINDS.MP4;
 
     if (isDirectMp4) {
       if (previewHlsRef.current) {
@@ -1809,7 +1858,7 @@ export default function VideoPlayer({
         previewHlsRef.current = null;
       }
     };
-  }, [streamUrl, referer]);
+  }, [streamUrl, referer, mediaType]);
 
   // Keep preview video in sync with real stream playback position when idle
   useEffect(() => {
@@ -2017,8 +2066,19 @@ export default function VideoPlayer({
   };
 
   // Handle Copying M3U8 Stream URL
+  // Copy/external players need a URL that works without the app's Referer/Cookie injection.
+  // Prefer the absolute local proxy URL (Range + CORS handled by /api/proxy), never the raw
+  // CDN URL that 403s outside the player.
+  const getShareableStreamUrl = () => {
+    if (serverPlaybackUrl) return toAbsoluteStreamUrl(serverPlaybackUrl);
+    const candidate = streamUrl && streamUrl.startsWith('/api/proxy')
+      ? streamUrl
+      : (rawStreamUrl ? toPlayableUrl(rawStreamUrl, referer) : streamUrl);
+    return toAbsoluteStreamUrl(candidate);
+  };
+
   const handleCopyLink = () => {
-    const linkToCopy = rawStreamUrl || streamUrl;
+    const linkToCopy = getShareableStreamUrl();
     if (linkToCopy) {
       navigator.clipboard.writeText(linkToCopy).then(() => {
         setCopiedLink(true);
@@ -2039,6 +2099,9 @@ export default function VideoPlayer({
     setDisplayBufferPercent(0);
     targetBufferPercentRef.current = 0;
     const proxied = toPlayableUrl(customInputUrl.trim(), referer);
+    mediaTypeRef.current = '';
+    setMediaType('');
+    setServerPlaybackUrl('');
     setRawStreamUrl(customInputUrl.trim());
     setStreamUrl(proxied);
     setShowLinkModal(false);
@@ -2857,19 +2920,50 @@ export default function VideoPlayer({
     const canvas = fsrCanvasRef.current;
     if (!video || !canvas || isEmbedSource) {
       setIsFsrActive(false);
+      setFsrBackend('');
       return;
     }
 
     let upscaler = null;
     let disposed = false;
+    let frameTimer = null;
 
-    const teardown = () => {
+    const teardown = (reason = '') => {
+      if (frameTimer) {
+        clearTimeout(frameTimer);
+        frameTimer = null;
+      }
       if (upscaler) {
         try { upscaler.dispose(); } catch {}
         upscaler = null;
       }
       fsrUpscalerRef.current = null;
       setIsFsrActive(false);
+      setFsrBackend('');
+      if (!reason) setFsrNotice('');
+    };
+
+    // Do not hide the native video until the upscaler has actually produced a frame. This
+    // prevents an iOS WebGL2 context failure from turning into a black screen.
+    const activateAfterFirstFrame = (created, attempt = 0) => {
+      if (disposed || upscaler !== created) return;
+      if (created.hasFrame) {
+        setIsFsrActive(true);
+        setFsrBackend(created.backend || 'webgl2');
+        if (created.backend === 'canvas2d') {
+          setFsrNotice('FSR Lite（Canvas 2D 高品質升頻；此裝置 WebGL2 不可用）');
+        } else {
+          setFsrNotice('');
+        }
+        return;
+      }
+      if (attempt >= 24) {
+        teardown('no-frame');
+        setFsrBackend('none');
+        setFsrNotice('此裝置無法建立升頻畫面，已保持原生播放。');
+        return;
+      }
+      frameTimer = setTimeout(() => activateAfterFirstFrame(created, attempt + 1), 100);
     };
 
     const evaluate = () => {
@@ -2894,12 +2988,14 @@ export default function VideoPlayer({
         const created = createFsrUpscaler({ canvas, video, sharpness: fsrSharpnessValue });
         if (!created || !created.isSupported) {
           try { created?.dispose?.(); } catch {}
+          setFsrBackend('none');
+          setFsrNotice('此裝置不支援 WebGL2/Canvas 升頻，已保持原生播放。');
           return;
         }
         upscaler = created;
         fsrUpscalerRef.current = created;
         created.start();
-        setIsFsrActive(true);
+        activateAfterFirstFrame(created);
         return;
       }
       if (!shouldRun && upscaler) {
@@ -2931,7 +3027,7 @@ export default function VideoPlayer({
       video.removeEventListener('playing', onReady);
       window.removeEventListener('resize', onResize);
       clearInterval(poll);
-      teardown();
+      teardown('unmount');
     };
   }, [streamUrl, isEmbedSource, fsrSettingEnabled, fsrSharpnessValue, fsrAutoEnableSetting, fsrRevision]);
 
@@ -3142,6 +3238,7 @@ export default function VideoPlayer({
               setDisplayBufferPercent(100);
               setIsBuffering(false);
               setIsPlaying(true);
+              setNeedsUserGesture(false);
               resetControlsTimeout(10000);
             }}
             onPause={() => {
@@ -3217,6 +3314,27 @@ export default function VideoPlayer({
             syncOffsetMs={effectiveSubtitleSyncMs}
             bottomClassName={isFsrActive ? 'bottom-24' : 'bottom-20'}
           />
+
+          {needsUserGesture && !isEmbedSource && (
+            <button
+              type="button"
+              onClick={() => {
+                const video = videoRef.current;
+                setNeedsUserGesture(false);
+                if (!video) return;
+                try { audioGraphRef.current?.ctx?.resume?.(); } catch {}
+                video.play().then(() => setIsPlaying(true)).catch(() => setNeedsUserGesture(true));
+              }}
+              className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/55 text-white cursor-pointer"
+              aria-label="點擊播放"
+            >
+              <span className="flex h-16 w-16 items-center justify-center rounded-full bg-[#E50914] shadow-2xl shadow-red-900/50">
+                <Play className="w-7 h-7 fill-white ml-1" />
+              </span>
+              <span className="text-sm font-bold">點擊播放 / Tap to play</span>
+              <span className="text-[11px] text-zinc-300">iOS 需要一次點擊才能開始播放</span>
+            </button>
+          )}
         </>
       )}
 
@@ -3399,7 +3517,7 @@ export default function VideoPlayer({
 
       {/* ─── Performance HUD (showPerformanceHud): FPS / heap / CPU / RAM ─── */}
       {showPerformanceHud && (
-        <div className="absolute top-4 right-4 z-[95] bg-black/85 text-emerald-300 font-mono text-[10px] p-2.5 rounded-xl border border-emerald-500/30 backdrop-blur-md shadow-2xl pointer-events-none select-none">
+        <div className="hidden sm:block absolute top-4 right-4 z-[95] bg-black/85 text-emerald-300 font-mono text-[10px] p-2.5 rounded-xl border border-emerald-500/30 backdrop-blur-md shadow-2xl pointer-events-none select-none">
           <div className="flex items-center gap-1.5 text-emerald-200 font-bold mb-1 tracking-wider">
             <Zap className="w-3 h-3" /> PERF
           </div>
@@ -4254,7 +4372,7 @@ export default function VideoPlayer({
 
       {/* Netflix Controls Overlay (hidden while floating — a compact bar takes over) */}
       <div className={`${
-        isMini ? 'hidden' : 'absolute inset-0 flex flex-col justify-between transition-opacity duration-300'
+        isMini ? 'hidden' : 'absolute inset-0 flex flex-col justify-between transition-opacity duration-300 pb-[env(safe-area-inset-bottom)]'
       } ${
         showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
       }`}>
@@ -4353,7 +4471,7 @@ export default function VideoPlayer({
             {/* Inspect / Change Stream Link */}
             <button
               onClick={() => setShowLinkModal(true)}
-              className="p-1.5 sm:p-2 rounded-full bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 transition-colors shrink-0"
+              className="hidden sm:flex p-1.5 sm:p-2 rounded-full bg-zinc-800/90 hover:bg-zinc-700 text-zinc-300 hover:text-white border border-zinc-700 transition-colors shrink-0"
               title={t('inspectStream')}
             >
               <Link2 className="w-4 h-4" />
@@ -4371,14 +4489,14 @@ export default function VideoPlayer({
               </button>
 
               {showExternalMenu && (
-                <div className="absolute right-0 top-full mt-2 w-64 bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl p-2 z-50 text-xs space-y-1">
+                <div className="absolute right-0 top-full mt-2 w-64 max-w-[calc(100vw-1rem)] bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl p-2 z-50 text-xs space-y-1">
                   <div className="px-3 py-1.5 border-b border-zinc-800 text-[11px] font-bold text-zinc-400 flex items-center justify-between">
                     <span>{platform.isMobile ? 'Mobile External Players' : 'External Media Players'}</span>
                     <span className="text-[10px] text-zinc-500 font-mono">
                       {platform.isIPad ? 'iPadOS' : platform.isIOS ? 'iOS' : platform.isAndroid ? 'Android' : 'Desktop'}
                     </span>
                   </div>
-                  {getExternalPlayerLinks(rawStreamUrl || streamUrl, displayTitle).map((p) => (
+                  {getExternalPlayerLinks(getShareableStreamUrl(), displayTitle).map((p) => (
                     <a
                       key={p.id}
                       href={p.scheme}
@@ -4418,7 +4536,7 @@ export default function VideoPlayer({
             {platform.supportsLocalMpv && (
               <button
                 onClick={() => onLaunchMpv(anime, episode, audioMode, rawStreamUrl || streamUrl)}
-                className="flex items-center gap-2 bg-zinc-800/90 hover:bg-zinc-700 text-emerald-400 hover:text-emerald-300 px-3.5 py-1.5 rounded-full border border-zinc-700 text-xs font-bold transition-all shadow-lg hover:scale-105 shrink-0"
+                className="hidden sm:flex items-center gap-2 bg-zinc-800/90 hover:bg-zinc-700 text-emerald-400 hover:text-emerald-300 px-3.5 py-1.5 rounded-full border border-zinc-700 text-xs font-bold transition-all shadow-lg hover:scale-105 shrink-0"
                 title={t('playInMpv')}
               >
                 <MonitorPlay className="w-4 h-4" />
@@ -4585,8 +4703,8 @@ export default function VideoPlayer({
             </span>
           </div>
 
-          {/* Action Row */}
-          <div className="flex items-center justify-between gap-1 sm:gap-2">
+          {/* Action Row: on phones the right-side controls wrap instead of overflowing. */}
+          <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
             {/* Left Playback Controls */}
             <div className="flex items-center gap-1 sm:gap-3">
               <button
@@ -4643,7 +4761,7 @@ export default function VideoPlayer({
             </div>
 
             {/* Right Action Controls */}
-            <div className="flex items-center gap-1 sm:gap-2.5 relative">
+            <div className="flex flex-wrap items-center justify-end gap-1 sm:gap-2.5 relative min-w-0">
               {/* Stream Source Switcher (Auto, Anime1, FramexTV, HiAnime) */}
               <div className="relative" ref={sourceMenuRef}>
                 <button
@@ -4660,10 +4778,10 @@ export default function VideoPlayer({
                   title="切換串流線路 / Stream Source"
                 >
                   <Radio className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                  <span className="hidden xs:inline">
+                  <span className="hidden sm:inline">
                     {activeSource === 'anime1' ? 'Anime1' : activeSource === '5dm' ? '5dm.dev' : activeSource === 'bahamut' ? '動畫瘋' : activeSource === 'allanime' ? 'Miruro' : activeSource === 'gogoanime' ? 'GogoAnime' : activeSource === 'framextv' ? 'FramexTV' : activeSource === 'webembed' ? '網頁備用' : activeSource === 'hianime' ? 'HiAnime' : activeSource === 'youtube' ? 'YouTube' : '自動線路'}
                   </span>
-                  <span className="xs:hidden">
+                  <span className="sm:hidden">
                     {activeSource === 'anime1' ? 'A1' : activeSource === '5dm' ? '5dm' : activeSource === 'bahamut' ? '巴哈' : activeSource === 'allanime' ? 'MR' : activeSource === 'gogoanime' ? 'Gogo' : activeSource === 'framextv' ? 'FX' : activeSource === 'webembed' ? '網頁' : activeSource === 'hianime' ? 'HA' : activeSource === 'youtube' ? 'YT' : '線路'}
                   </span>
                 </button>
@@ -4719,7 +4837,7 @@ export default function VideoPlayer({
                 onClick={() => {
                   setVideoFit(prev => prev === 'contain' ? 'cover' : prev === 'cover' ? 'fill' : 'contain');
                 }}
-                className="flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1 rounded-full text-[11px] sm:text-xs font-bold border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors"
+                className="hidden sm:flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1 rounded-full text-[11px] sm:text-xs font-bold border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 hover:text-white transition-colors"
                 title={`畫面比例: ${videoFit === 'contain' ? '原比例 (Fit)' : videoFit === 'cover' ? '填滿螢幕 (Cover)' : '延展 (Stretch)'}`}
               >
                 <Film className="w-3 h-3 sm:w-3.5 sm:h-3.5 text-zinc-400" />
@@ -4738,10 +4856,12 @@ export default function VideoPlayer({
                       ? 'bg-emerald-600/30 text-emerald-300 border-emerald-500/50'
                       : 'bg-zinc-800/80 hover:bg-zinc-700 text-zinc-300 hover:text-white border-zinc-700'
                   }`}
-                  title="FSR 超解析度升頻 (AMD FidelityFX EASU + RCAS)"
+                  title={fsrBackend === 'canvas2d' ? 'FSR Lite（Canvas 2D 相容升頻）' : 'FSR 超解析度升頻 (AMD FidelityFX EASU + RCAS)'}
                 >
                   <Sparkles className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                  <span className="hidden xs:inline">{isFsrActive ? 'FSR ON' : 'FSR'}</span>
+                  <span className="hidden sm:inline">
+                    {isFsrActive ? (fsrBackend === 'canvas2d' ? 'FSR Lite' : 'FSR ON') : 'FSR'}
+                  </span>
                 </button>
 
                 {showFsrMenu && (() => {
@@ -4753,10 +4873,12 @@ export default function VideoPlayer({
                     ? 'high'
                     : 'medium';
                   return (
-                    <div className="absolute bottom-9 right-0 bg-[#1f1f1f] border border-zinc-700 rounded-xl py-1.5 shadow-2xl z-50 min-w-[200px] animate-in fade-in zoom-in-95">
+                    <div className="absolute bottom-9 right-0 bg-[#1f1f1f] border border-zinc-700 rounded-xl py-1.5 shadow-2xl z-50 w-[220px] max-w-[calc(100vw-1rem)] animate-in fade-in zoom-in-95">
                       <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-400 border-b border-zinc-800/80 flex items-center justify-between">
                         <span>FSR 升頻</span>
-                        <span className="text-[9px] text-zinc-500">EASU + RCAS</span>
+                        <span className="text-[9px] text-zinc-500">
+                          {isFsrActive && fsrBackend === 'canvas2d' ? 'Canvas2D Lite' : 'EASU + RCAS'}
+                        </span>
                       </div>
                       {FSR_PRESETS.map(preset => (
                         <button
@@ -4772,8 +4894,12 @@ export default function VideoPlayer({
                         </button>
                       ))}
                       <div className="px-3 py-1 border-t border-zinc-800/80 text-[9px] leading-relaxed text-zinc-500">
-                        {isFsrActive
-                          ? 'WebGL2 升頻中（原始解析度低於顯示解析度）'
+                        {fsrNotice
+                          ? fsrNotice
+                          : isFsrActive
+                          ? (fsrBackend === 'canvas2d'
+                            ? 'FSR Lite（Canvas 2D 高品質升頻）'
+                            : 'WebGL2 升頻中（EASU + RCAS）')
                           : fsrAutoEnableSetting
                           ? '低於 1080p 的片源會自動啟用；已達顯示解析度時自動略過'
                           : '僅在啟用時升頻；原始解析度已足夠時自動略過'}
@@ -4841,12 +4967,12 @@ export default function VideoPlayer({
                   }
                 >
                   <Subtitles className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                  <span className="hidden xs:inline">
+                  <span className="hidden sm:inline">
                     {selectedSubIndex === -1 
                       ? (currentLang === 'en' ? 'Subs: Off' : currentLang === 'ja' ? '字幕: 關' : '字幕: 關') 
                       : (currentLang === 'en' ? 'Subs: On' : currentLang === 'ja' ? '字幕: 開' : '字幕: 開')}
                   </span>
-                  <span className="xs:hidden">
+                  <span className="sm:hidden">
                     {selectedSubIndex === -1 ? 'CC' : selectedEmbeddedSubtitle ? 'CC內' : 'CC✓'}
                   </span>
                 </button>
@@ -5050,7 +5176,7 @@ export default function VideoPlayer({
               <button
                 onClick={onPrevEpisode}
                 disabled={episode <= 1}
-                className="hidden xs:flex p-1.5 sm:p-2 rounded-full hover:bg-white/20 disabled:opacity-30 text-white transition-colors"
+                className="hidden sm:flex p-1.5 sm:p-2 rounded-full hover:bg-white/20 disabled:opacity-30 text-white transition-colors"
                 title={t('prevEpisode') || 'Previous Episode'}
               >
                 <SkipBack className="w-4 h-4 sm:w-5 sm:h-5" />
@@ -5058,7 +5184,7 @@ export default function VideoPlayer({
 
               <button
                 onClick={onNextEpisode}
-                className="hidden xs:flex p-1.5 sm:p-2 rounded-full hover:bg-white/20 text-white transition-colors"
+                className="hidden sm:flex p-1.5 sm:p-2 rounded-full hover:bg-white/20 text-white transition-colors"
                 title={t('nextEpisode') || 'Next Episode'}
               >
                 <SkipForward className="w-4 h-4 sm:w-5 sm:h-5" />

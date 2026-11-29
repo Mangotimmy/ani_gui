@@ -785,6 +785,17 @@ app.post('/api/stream', async (req, res) => {
         data: streamData || null
       });
     }
+    // Provide an absolute playback URL so copy-link / external players work even when the
+    // relative /api/proxy path is not resolved by the caller.
+    try {
+      const origin = `${req.protocol}://${req.get('host')}`;
+      const candidate = streamData.proxiedStreamUrl || streamData.streamUrl;
+      if (candidate) {
+        streamData.playbackUrl = new URL(candidate, origin).href;
+      }
+    } catch {
+      // keep the relative URL if the candidate cannot be resolved
+    }
     res.json({ success: true, data: streamData });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -1188,6 +1199,7 @@ app.get('/api/system/info', (req, res) => {
   try {
     const isContainer = isContainerEnvironment();
     const isElectron = typeof global.__openDevTools === 'function' || typeof global.__selectFolder === 'function';
+    const serverMode = isElectron ? 'electron-local' : (isContainer ? 'docker' : 'server-host');
     res.json({
       success: true,
       platform: process.platform,
@@ -1206,6 +1218,7 @@ app.get('/api/system/info', (req, res) => {
       isContainer,
       containerType: isContainer ? (fs.existsSync('/etc/alpine-release') ? 'Linux Alpine' : 'Linux Container') : null,
       isElectron,
+      serverMode,
       hasElectronDevTools: typeof global.__openDevTools === 'function',
       hasNativeFolderPicker: typeof global.__selectFolder === 'function' || process.platform === 'win32'
     });

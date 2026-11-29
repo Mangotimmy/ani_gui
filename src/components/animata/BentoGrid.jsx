@@ -14,6 +14,7 @@ export default function BentoGrid({
   containerType = 'Linux Alpine',
   onOpenArchitectureSettings,
   onScrollToPowerShell,
+  runtimeMode = '',
   currentLang = 'zh-TW',
   trendingCount = 0,
   activeDownloadsCount = 0,
@@ -22,7 +23,11 @@ export default function BentoGrid({
   const isZh = currentLang.startsWith('zh');
   const handlePowerShellClick = onScrollToPowerShell || onOpenArchitectureSettings;
 
-  const isDesktop = typeof window !== 'undefined' && Boolean(window.aniflixDesktop?.isDesktop);
+  const isDesktop = runtimeMode
+    ? (runtimeMode === 'desktop-local' || runtimeMode === 'desktop-remote')
+    : (typeof window !== 'undefined' && Boolean(window.aniflixDesktop?.isDesktop));
+  const isDesktopLocal = runtimeMode === 'desktop-local';
+  const isDesktopRemote = runtimeMode === 'desktop-remote';
   const isDockerContainer = Boolean(isContainer);
   const isWebMode = !isDockerContainer && !isDesktop;
 
@@ -45,12 +50,12 @@ export default function BentoGrid({
                 <span className="text-xs font-bold uppercase tracking-wider text-emerald-400">
                   {isDockerContainer 
                     ? 'Docker Server Online' 
-                    : (isDesktop ? 'PC Desktop Active' : 'Host Server Active')}
+                    : (isDesktopLocal ? 'PC Desktop Active' : isDesktopRemote ? 'PC Desktop · Remote Server' : 'Host Server Active')}
                 </span>
               </div>
 
               <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700">
-                {isDockerContainer ? 'Port 3000 (HTTP)' : (isDesktop ? 'Port 3001 (IPC)' : 'Port 3001 (HTTP)')}
+                {isDockerContainer ? 'Port 3000 (HTTP)' : (isDesktopLocal ? 'Port 3001 (IPC)' : isDesktopRemote ? 'Remote HTTP' : 'Port 3001 (HTTP)')}
               </span>
             </div>
 

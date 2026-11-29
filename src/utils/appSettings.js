@@ -10,6 +10,8 @@
 // directly), otherwise through the Express REST API (/api/settings). Either way the merged
 // 63-key object is returned so callers can treat the store as a single source of truth.
 
+import { RUNTIME_MODES } from './deployment.js';
+
 // ---------------------------------------------------------------------------
 // Keys (exact 63, same order as shared/settings.defaults.cjs → DEFAULT_APP_SETTINGS)
 // ---------------------------------------------------------------------------
@@ -97,6 +99,87 @@ export const SETTING_KEYS = [
   'showPerformanceHud',
   'uiLanguage'
 ];
+
+// Where each setting is applied/stored (mirrors shared/settings.defaults.cjs SETTING_SCOPE).
+// The Settings UI uses this to hide settings that do not exist in the current runtime mode.
+export const SETTING_SCOPE = {
+  autoLaunchAtLogin: 'desktop',
+  startMinimizedToTray: 'desktop',
+  fastStartupPreload: 'desktop',
+  startupPage: 'client',
+  closeButtonAction: 'desktop',
+  showTrayNotifications: 'desktop',
+  hardwareVideoDecode: 'desktop',
+  gpuRasterization: 'desktop',
+  compactRamMode: 'client',
+  maxV8HeapMB: 'desktop',
+  workerThreadPoolSize: 'desktop-host',
+  pauseAnimationsInBackground: 'client',
+  enableFsrUpscaling: 'client',
+  fsrSharpness: 'client',
+  fsrAutoEnableBelow1080p: 'client',
+  posterCacheLimitMB: 'desktop-host',
+  metadataCacheTtlHours: 'desktop-host',
+  hlsMaxBufferSeconds: 'client',
+  hlsBackBufferSeconds: 'client',
+  clearCacheOnExit: 'desktop-host',
+  customCacheDirectory: 'desktop-host',
+  defaultQuality: 'client',
+  defaultPlaybackSpeed: 'client',
+  autoPlayNextEpisode: 'client',
+  rememberPlaybackPosition: 'client',
+  autoResumeThresholdPercent: 'client',
+  doubleClickFullscreen: 'client',
+  skipIntroSeconds: 'client',
+  skipOutroSeconds: 'client',
+  autoSkipIntro: 'client',
+  arrowKeySeekSeconds: 'client',
+  longPressFastForwardSpeed: 'client',
+  mouseWheelAction: 'client',
+  defaultSubtitleLang: 'client',
+  autoConvertSubtitlesTradSimp: 'client',
+  subtitleFontSize: 'client',
+  subtitleTextColor: 'client',
+  subtitleBgOpacity: 'client',
+  subtitleSyncOffsetMs: 'client',
+  defaultVolume: 'client',
+  volumeBoostPercent: 'client',
+  normalizeAudioLoudness: 'client',
+  preferredAudioLang: 'client',
+  pauseAudioOnMinimizeToTray: 'desktop',
+  muteOnFocusLost: 'client',
+  primary5dmDomain: 'server',
+  autoConvertSearchTradToSimp: 'server',
+  autoSourceFallback: 'server',
+  sourcePriorityOrder: 'server',
+  resolverTimeoutMs: 'server',
+  circuitBreakerCooldownMinutes: 'server',
+  proxyMode: 'desktop-host',
+  customProxyUrl: 'desktop-host',
+  customUserAgent: 'server',
+  enableDohDns: 'desktop-host',
+  maxStreamRetryCount: 'server',
+  shareSessionCookiesWithResolver: 'server',
+  downloadDir: 'server',
+  maxConcurrentDownloads: 'server',
+  downloadSpeedLimitMBps: 'server',
+  autoEmbedSubtitlesInDownload: 'server',
+  showPerformanceHud: 'client',
+  uiLanguage: 'client'
+};
+
+export const LEGACY_SETTING_SCOPE = {
+  gpuProfile: 'desktop',
+  enableUpscale: 'desktop',
+  enableBackdropBlur: 'desktop',
+  mpvProfile: 'server',
+  uiScale: 'desktop',
+  bahamutCookie: 'server',
+  enabledSources: 'server',
+  enableWebEmbedFallback: 'server',
+  customEmbedTemplate: 'server',
+  theme: 'client'
+};
 
 // Legacy keys still persisted in settings.json for older features (GPU profile card, source
 // toggles, Bahamut cookie, embed template). They are not part of the 63 shared keys but the
@@ -241,7 +324,14 @@ export const SETTING_CATEGORIES = [
     label: '啟動與系統匣',
     labelEn: 'Startup & Tray',
     description: '開機行為、啟動頁面、關閉按鈕與系統匣通知。',
-    keys: ['autoLaunchAtLogin', 'startMinimizedToTray', 'fastStartupPreload', 'startupPage', 'closeButtonAction', 'showTrayNotifications']
+    keys: ['autoLaunchAtLogin', 'startMinimizedToTray', 'fastStartupPreload', 'startupPage', 'closeButtonAction', 'showTrayNotifications'],
+    modeCopy: {
+      'web-server': {
+        label: '啟動頁面',
+        labelEn: 'Startup Page',
+        description: 'Web 模式僅保留啟動頁面；開機自啟、系統匣與關閉按鈕為桌面版功能。'
+      }
+    }
   },
   {
     id: 'performance',
@@ -253,7 +343,17 @@ export const SETTING_CATEGORIES = [
       'hardwareVideoDecode', 'gpuRasterization', 'compactRamMode', 'maxV8HeapMB',
       'workerThreadPoolSize', 'pauseAnimationsInBackground',
       'enableFsrUpscaling', 'fsrSharpness', 'fsrAutoEnableBelow1080p'
-    ]
+    ],
+    modeCopy: {
+      'web-server': {
+        label: '效能與畫質',
+        labelEn: 'Performance & Quality',
+        description: 'FSR 升頻與背景動畫；硬體解碼/GPU 旗標為桌面版客戶端設定，已隱藏。'
+      },
+      'desktop-remote': {
+        description: 'GPU 設定套用於此桌面客戶端；工作執行緒數為本機後端專用，已隱藏。'
+      }
+    }
   },
   {
     id: 'storage',
@@ -261,7 +361,19 @@ export const SETTING_CATEGORIES = [
     label: '快取與儲存',
     labelEn: 'Cache & Storage',
     description: '封面快取、中繼資料時效、HLS 緩衝與自訂快取目錄。',
-    keys: ['posterCacheLimitMB', 'metadataCacheTtlHours', 'hlsMaxBufferSeconds', 'hlsBackBufferSeconds', 'clearCacheOnExit', 'customCacheDirectory']
+    keys: ['posterCacheLimitMB', 'metadataCacheTtlHours', 'hlsMaxBufferSeconds', 'hlsBackBufferSeconds', 'clearCacheOnExit', 'customCacheDirectory'],
+    modeCopy: {
+      'web-server': {
+        label: 'HLS 緩衝與快取',
+        labelEn: 'HLS Buffer & Cache',
+        description: 'HLS 播放緩衝；封面快取上限、中繼資料 TTL 與自訂目錄由伺服器環境變數管理。'
+      },
+      'desktop-remote': {
+        label: 'HLS 緩衝與伺服器快取',
+        labelEn: 'HLS Buffer & Server Cache',
+        description: 'HLS 播放緩衝；快取目錄/TTL 由遠端伺服器環境變數管理，已隱藏本機設定。'
+      }
+    }
   },
   {
     id: 'player',
@@ -293,7 +405,12 @@ export const SETTING_CATEGORIES = [
     label: '音訊與輸出',
     labelEn: 'Audio & Output',
     description: '預設音量、音量增強、響度標準化與背景靜音行為。',
-    keys: ['defaultVolume', 'volumeBoostPercent', 'normalizeAudioLoudness', 'preferredAudioLang', 'pauseAudioOnMinimizeToTray', 'muteOnFocusLost']
+    keys: ['defaultVolume', 'volumeBoostPercent', 'normalizeAudioLoudness', 'preferredAudioLang', 'pauseAudioOnMinimizeToTray', 'muteOnFocusLost'],
+    modeCopy: {
+      'web-server': {
+        description: '音量、增強、響度與焦點靜音；最小化至系統匣暫停為桌面版功能，已隱藏。'
+      }
+    }
   },
   {
     id: 'sources',
@@ -309,7 +426,19 @@ export const SETTING_CATEGORIES = [
     label: '網路、代理與安全',
     labelEn: 'Network & Proxy',
     description: '代理模式、DoH 加密 DNS、自訂 UA、重試次數與 Cookie 共用。',
-    keys: ['proxyMode', 'customProxyUrl', 'customUserAgent', 'enableDohDns', 'maxStreamRetryCount', 'shareSessionCookiesWithResolver']
+    keys: ['proxyMode', 'customProxyUrl', 'customUserAgent', 'enableDohDns', 'maxStreamRetryCount', 'shareSessionCookiesWithResolver'],
+    modeCopy: {
+      'web-server': {
+        label: '網路與安全',
+        labelEn: 'Network & Security',
+        description: '自訂 UA、重試與 Cookie 共用；代理/DoH 由伺服器主機環境變數管理，已隱藏。'
+      },
+      'desktop-remote': {
+        label: '網路與安全',
+        labelEn: 'Network & Security',
+        description: '自訂 UA、重試與 Cookie 共用；代理/DoH 屬本機後端設定，已隱藏。'
+      }
+    }
   },
   {
     id: 'downloads',
@@ -472,7 +601,7 @@ export const SETTING_META = {
   },
   enableFsrUpscaling: {
     type: 'boolean', control: 'toggle', label: 'FSR 影片升頻', labelEn: 'FSR upscaling',
-    description: '以 FidelityFX Super Resolution 將低於螢幕解析度的影片即時升頻。'
+    description: '以 FidelityFX Super Resolution 將低於螢幕解析度的影片即時升頻；WebGL2 不可用時自動改用 Canvas2D Lite。'
   },
   fsrSharpness: {
     type: 'number', control: 'slider', label: 'FSR 銳利度', labelEn: 'FSR sharpness',
@@ -802,14 +931,69 @@ export function getSettingMeta(key) {
   return SETTING_META[key] || null;
 }
 
-export function getCategoryById(id) {
-  return SETTING_CATEGORIES.find(cat => cat.id === id) || SETTING_CATEGORIES[0];
+export function getCategoryById(id, mode = null) {
+  const source = mode ? getVisibleCategories(mode) : SETTING_CATEGORIES;
+  return source.find(cat => cat.id === id) || source[0] || SETTING_CATEGORIES[0];
 }
 
 /** All setting keys belonging to a category (utility panes have none). */
-export function getCategoryKeys(categoryId) {
-  const cat = getCategoryById(categoryId);
-  return Array.isArray(cat?.keys) ? cat.keys.filter(key => SETTING_KEYS.includes(key)) : [];
+export function getCategoryKeys(categoryId, mode = null) {
+  const cat = getCategoryById(categoryId, mode);
+  const visible = mode ? getVisibleSettingKeys(mode) : null;
+  return Array.isArray(cat?.keys)
+    ? cat.keys.filter(key => SETTING_KEYS.includes(key) && (!visible || visible.has(key)))
+    : [];
+}
+
+// ---------------------------------------------------------------------------
+// Runtime-mode visibility
+// ---------------------------------------------------------------------------
+
+export function getSettingScope(key) {
+  return SETTING_SCOPE[key] || LEGACY_SETTING_SCOPE[key] || 'client';
+}
+
+/**
+ * Whether a setting exists in the current runtime mode.
+ * `detecting` is treated as visible so a half-rendered modal never looks empty; the modal
+ * gates rendering until the mode is known.
+ */
+export function isSettingVisible(key, mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  if (!SETTING_SCOPE[key]) return true;
+  if (!mode || mode === RUNTIME_MODES.DETECTING) return true;
+  const scope = SETTING_SCOPE[key];
+  if (mode === RUNTIME_MODES.WEB_SERVER) return scope === 'client' || scope === 'server';
+  if (mode === RUNTIME_MODES.DESKTOP_REMOTE) return scope !== 'desktop-host';
+  return true;
+}
+
+export function getVisibleSettingKeys(mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  return new Set(SETTING_KEYS.filter(key => isSettingVisible(key, mode)));
+}
+
+export function getHiddenSettingKeys(mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  return SETTING_KEYS.filter(key => !isSettingVisible(key, mode));
+}
+
+/**
+ * Categories for the sidebar, with hidden keys removed and optional mode-specific copy.
+ * Utility panes (system/backup/content) are always kept; their bodies adapt internally.
+ */
+export function getVisibleCategories(mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  const visible = getVisibleSettingKeys(mode);
+  return SETTING_CATEGORIES.map((category) => {
+    const copy = category.modeCopy?.[mode] || null;
+    return {
+      ...category,
+      ...(copy || {}),
+      keys: (category.keys || []).filter(key => visible.has(key))
+    };
+  });
+}
+
+/** Human-readable list of hidden labels for notices (zh-TW base labels). */
+export function getHiddenSettingLabels(mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  return getHiddenSettingKeys(mode).map(key => SETTING_META[key]?.label || key);
 }
 
 // ---------------------------------------------------------------------------
@@ -873,6 +1057,113 @@ function splitLegacy(patch = {}) {
   return { app, legacy };
 }
 
+const KNOWN_MODES = new Set([
+  RUNTIME_MODES.DESKTOP_LOCAL,
+  RUNTIME_MODES.DESKTOP_REMOTE,
+  RUNTIME_MODES.WEB_SERVER
+]);
+
+function normalizeMode(mode, bridge) {
+  if (KNOWN_MODES.has(mode)) return mode;
+  return bridge ? RUNTIME_MODES.DESKTOP_LOCAL : RUNTIME_MODES.WEB_SERVER;
+}
+
+function isServerScoped(key) {
+  return getSettingScope(key) === 'server';
+}
+
+function isLegacyVisible(key, mode) {
+  const scope = LEGACY_SETTING_SCOPE[key] || 'client';
+  if (!mode || mode === RUNTIME_MODES.DETECTING) return true;
+  if (mode === RUNTIME_MODES.WEB_SERVER) return scope !== 'desktop' && scope !== 'desktop-host';
+  if (mode === RUNTIME_MODES.DESKTOP_REMOTE) return scope !== 'desktop-host';
+  return true;
+}
+
+/** Split a settings patch into the local Electron store and the server store. */
+export function splitSettingsByMode(patch = {}, mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  const { app, legacy } = splitLegacy(patch);
+  const cleanApp = sanitizeAppSettings(app);
+  const all = { ...cleanApp, ...legacy };
+  const local = {};
+  const server = {};
+
+  if (mode === RUNTIME_MODES.WEB_SERVER) {
+    Object.assign(server, all);
+  } else if (mode === RUNTIME_MODES.DESKTOP_LOCAL) {
+    Object.assign(local, all);
+    for (const [key, value] of Object.entries(all)) {
+      if (isServerScoped(key)) server[key] = value;
+    }
+  } else {
+    for (const [key, value] of Object.entries(all)) {
+      if (isServerScoped(key)) server[key] = value;
+      else local[key] = value;
+    }
+  }
+
+  return { local, server, app: cleanApp, all };
+}
+
+/**
+ * Merge a local and a server settings object for a mode.
+ * desktop-remote: server-scoped keys come from the server, everything else from local.
+ * desktop-local: the local file is the server file, so local wins and server values only
+ * backfill missing server keys.
+ */
+export function mergeSettingsForMode(local, remote, mode = RUNTIME_MODES.DESKTOP_LOCAL) {
+  const localMerged = mergeWithDefaults(local || {});
+  const remoteMerged = mergeWithDefaults(remote || {});
+  if (mode === RUNTIME_MODES.WEB_SERVER) return remoteMerged;
+
+  const merged = { ...localMerged };
+  for (const key of SETTING_KEYS) {
+    if (!isServerScoped(key)) continue;
+    if (mode === RUNTIME_MODES.DESKTOP_REMOTE) {
+      merged[key] = remoteMerged[key];
+    } else if (remote && remote[key] !== undefined) {
+      merged[key] = remoteMerged[key];
+    }
+  }
+  return merged;
+}
+
+async function fetchRemoteSettings() {
+  try {
+    const res = await fetch('/api/settings', { headers: { Accept: 'application/json' } });
+    if (!res.ok) return null;
+    return await unwrapSettingsPayload(await res.json());
+  } catch (err) {
+    console.warn('[appSettings] GET /api/settings failed:', err?.message || err);
+    return null;
+  }
+}
+
+async function readBridgeSettings(bridge) {
+  if (!bridge?.get) return null;
+  try {
+    return await unwrapSettingsPayload(await bridge.get());
+  } catch (err) {
+    console.warn('[appSettings] desktop settings.get failed:', err?.message || err);
+    return null;
+  }
+}
+
+async function postSettings(path, body) {
+  try {
+    const res = await fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+    if (!res.ok) return null;
+    return await unwrapSettingsPayload(await res.json());
+  } catch (err) {
+    console.warn(`[appSettings] POST ${path} failed:`, err?.message || err);
+    return null;
+  }
+}
+
 /** Last known settings from the local cache (merged with defaults). Synchronous. */
 export function getCachedAppSettings() {
   return mergeWithDefaults(readCachedSettings() || {});
@@ -883,93 +1174,115 @@ export function getCachedAppSettings() {
 // ---------------------------------------------------------------------------
 
 /**
- * Load the full 63-key settings object (always merged with defaults).
- * Never throws: falls back to localStorage cache, then CRITICAL_DEFAULTS.
+ * Load the full 63-key settings object for a runtime mode.
+ *
+ * - web-server: REST only (there is no local store).
+ * - desktop-local: Electron bridge (the local file is also the server file).
+ * - desktop-remote: local bridge for client/desktop keys + remote `/api/settings` for
+ *   server keys, so the two environments never overwrite each other.
+ * Never throws: falls back to the local cache then CRITICAL_DEFAULTS.
+ *
+ * @param {{ mode?: string }} [options]
  */
-export async function loadAppSettings() {
+export async function loadAppSettings({ mode } = {}) {
   const bridge = getDesktopSettingsBridge();
+  const effectiveMode = normalizeMode(mode, bridge);
+  const cached = mergeWithDefaults(readCachedSettings() || {});
 
-  if (bridge?.get) {
-    try {
-      const data = await unwrapSettingsPayload(await bridge.get());
-      if (data) {
-        const merged = mergeWithDefaults(data);
-        writeCachedSettings(merged);
-        return merged;
-      }
-    } catch (err) {
-      console.warn('[appSettings] desktop settings.get failed, falling back:', err?.message || err);
-    }
+  if (effectiveMode === RUNTIME_MODES.WEB_SERVER) {
+    const remote = await fetchRemoteSettings();
+    const merged = remote ? mergeWithDefaults(remote) : cached;
+    writeCachedSettings(merged);
+    return merged;
   }
 
-  try {
-    const res = await fetch('/api/settings', { headers: { Accept: 'application/json' } });
-    if (res.ok) {
-      const data = await unwrapSettingsPayload(await res.json());
-      if (data) {
-        const merged = mergeWithDefaults(data);
-        writeCachedSettings(merged);
-        return merged;
-      }
+  if (effectiveMode === RUNTIME_MODES.DESKTOP_LOCAL) {
+    const local = await readBridgeSettings(bridge);
+    if (local) {
+      const merged = mergeWithDefaults(local);
+      writeCachedSettings(merged);
+      return merged;
     }
-  } catch (err) {
-    console.warn('[appSettings] GET /api/settings failed, using cache:', err?.message || err);
+    const remote = await fetchRemoteSettings();
+    const merged = remote ? mergeWithDefaults(remote) : cached;
+    writeCachedSettings(merged);
+    return merged;
   }
 
-  const cached = readCachedSettings();
-  return mergeWithDefaults(cached || {});
+  // desktop-remote: local client preferences + remote server settings.
+  const [local, remote] = await Promise.all([
+    readBridgeSettings(bridge),
+    fetchRemoteSettings()
+  ]);
+  const merged = mergeSettingsForMode(
+    local || cached,
+    remote || cached,
+    RUNTIME_MODES.DESKTOP_REMOTE
+  );
+  writeCachedSettings(merged);
+  return merged;
 }
 
 /**
- * Persist a partial settings patch (app + legacy keys). Resolves to the merged
- * full settings object so callers can replace their state atomically.
+ * Persist a partial settings patch (app + legacy keys) in the correct store(s) for the mode.
  *
- * Two stores cooperate:
- *  - the Electron desktop bridge manages the 63 shared keys (WAL file + native flags);
- *  - the Express backend also persists legacy keys and applies downloader settings live.
- * We therefore always notify the backend as well (best effort) so settings such as
- * maxConcurrentDownloads / downloadDir take effect without a restart.
+ * - web-server: POST everything to the active server.
+ * - desktop-local: bridge writes the local settings.json (which is also the server file);
+ *   server-scoped keys are also POSTed so downloader/source changes apply immediately.
+ * - desktop-remote: bridge only gets client+desktop keys, REST only gets server keys.
+ *
+ * Resolves to a full 63-key merged view for the UI.
+ *
+ * @param {object} patch
+ * @param {{ mode?: string }} [options]
  */
-export async function saveAppSettings(patch = {}) {
-  const { app, legacy } = splitLegacy(patch);
-  const cleanApp = sanitizeAppSettings(app);
-  const payload = { ...cleanApp, ...legacy };
+export async function saveAppSettings(patch = {}, { mode } = {}) {
   const bridge = getDesktopSettingsBridge();
+  const effectiveMode = normalizeMode(mode, bridge);
+  const { local, server, all } = splitSettingsByMode(patch, effectiveMode);
 
-  let next = null;
+  // A desktop mode without a bridge can only persist through the server.
+  if (!bridge && effectiveMode !== RUNTIME_MODES.WEB_SERVER) {
+    Object.assign(server, local);
+    for (const key of Object.keys(local)) delete local[key];
+  }
 
-  if (bridge?.set) {
+  const cached = mergeWithDefaults(readCachedSettings() || {});
+  let localResult = null;
+  let remoteResult = null;
+
+  if (Object.keys(local).length > 0 && bridge?.set) {
     try {
-      const res = await unwrapSettingsPayload(await bridge.set(payload));
-      if (res) next = mergeWithDefaults(res);
+      localResult = await unwrapSettingsPayload(await bridge.set(local));
     } catch (err) {
-      console.warn('[appSettings] desktop settings.set failed, falling back to REST:', err?.message || err);
+      console.warn('[appSettings] desktop settings.set failed:', err?.message || err);
     }
   }
 
-  // Backend sync: applies downloader settings and persists legacy keys. Even when the
-  // desktop bridge already wrote the file, this keeps the running worker in sync.
-  try {
-    const res = await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(payload)
-    });
-    if (res.ok) {
-      const data = await unwrapSettingsPayload(await res.json());
-      if (data) {
-        const merged = mergeWithDefaults(data);
-        next = next ? { ...next, ...merged } : merged;
-      }
-    }
-  } catch (err) {
-    console.warn('[appSettings] POST /api/settings failed:', err?.message || err);
+  if (Object.keys(server).length > 0) {
+    remoteResult = await postSettings('/api/settings', server);
   }
 
-  if (!next) {
-    // Offline: keep the optimistic value locally so the UI stays responsive.
-    const cached = readCachedSettings() || {};
-    next = mergeWithDefaults({ ...cached, ...cleanApp });
+  let next;
+  if (effectiveMode === RUNTIME_MODES.WEB_SERVER) {
+    next = remoteResult
+      ? mergeWithDefaults(remoteResult)
+      : mergeWithDefaults({ ...cached, ...all });
+  } else if (effectiveMode === RUNTIME_MODES.DESKTOP_LOCAL) {
+    const base = localResult
+      ? mergeWithDefaults(localResult)
+      : mergeWithDefaults({ ...cached, ...all });
+    next = remoteResult
+      ? mergeSettingsForMode(base, remoteResult, RUNTIME_MODES.DESKTOP_LOCAL)
+      : base;
+  } else {
+    // desktop-remote: never write remote server values into the local store.
+    const base = localResult
+      ? mergeSettingsForMode(localResult, cached, RUNTIME_MODES.DESKTOP_REMOTE)
+      : mergeSettingsForMode({ ...cached, ...local }, cached, RUNTIME_MODES.DESKTOP_REMOTE);
+    next = remoteResult
+      ? mergeSettingsForMode(base, remoteResult, RUNTIME_MODES.DESKTOP_REMOTE)
+      : base;
   }
 
   writeCachedSettings(next);
@@ -979,50 +1292,76 @@ export async function saveAppSettings(patch = {}) {
 
 /**
  * Reset all settings, or only the listed keys, back to defaults.
+ * Only keys visible in the current mode are touched; hidden desktop settings keep their
+ * stored values. Local and server stores are reset independently.
+ *
  * @param {string[]|null} keys
+ * @param {{ mode?: string }} [options]
  */
-export async function resetAppSettings(keys = null) {
-  const list = Array.isArray(keys) && keys.length > 0
-    ? keys.filter(key => SETTING_KEYS.includes(key) || LEGACY_SETTING_KEYS.includes(key))
-    : [...SETTING_KEYS, ...LEGACY_SETTING_KEYS];
+export async function resetAppSettings(keys = null, { mode } = {}) {
   const bridge = getDesktopSettingsBridge();
+  const effectiveMode = normalizeMode(mode, bridge);
+  const requested = Array.isArray(keys) && keys.length > 0 ? keys : null;
+  const source = requested || [...SETTING_KEYS, ...LEGACY_SETTING_KEYS];
+  const list = Array.from(new Set(source)).filter((key) => {
+    if (SETTING_KEYS.includes(key)) return isSettingVisible(key, effectiveMode);
+    if (LEGACY_SETTING_KEYS.includes(key)) return isLegacyVisible(key, effectiveMode);
+    return false;
+  });
 
-  let next = null;
+  const localKeys = [];
+  const serverKeys = [];
+  for (const key of list) {
+    const serverScoped = SETTING_KEYS.includes(key)
+      ? isServerScoped(key)
+      : (LEGACY_SETTING_SCOPE[key] || 'client') === 'server';
+    if (effectiveMode === RUNTIME_MODES.WEB_SERVER) {
+      serverKeys.push(key);
+    } else if (effectiveMode === RUNTIME_MODES.DESKTOP_LOCAL) {
+      localKeys.push(key);
+      if (serverScoped) serverKeys.push(key);
+    } else if (serverScoped) {
+      serverKeys.push(key);
+    } else {
+      localKeys.push(key);
+    }
+  }
 
-  if (bridge?.reset) {
+  if (!bridge && effectiveMode !== RUNTIME_MODES.WEB_SERVER && localKeys.length > 0) {
+    serverKeys.push(...localKeys.splice(0, localKeys.length));
+  }
+
+  const cached = mergeWithDefaults(readCachedSettings() || {});
+  let localResult = null;
+  let remoteResult = null;
+
+  if (localKeys.length > 0 && bridge?.reset) {
     try {
-      const res = await unwrapSettingsPayload(await bridge.reset(keys ? list : undefined));
-      if (res) next = mergeWithDefaults(res);
+      localResult = await unwrapSettingsPayload(await bridge.reset(localKeys));
     } catch (err) {
-      console.warn('[appSettings] desktop settings.reset failed, falling back to REST:', err?.message || err);
+      console.warn('[appSettings] desktop settings.reset failed:', err?.message || err);
     }
   }
 
-  // Always ask the backend too: it resets legacy keys and re-applies downloader settings.
-  try {
-    const res = await fetch('/api/settings/reset', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(keys && keys.length > 0 ? { keys: list } : {})
-    });
-    if (res.ok) {
-      const data = await unwrapSettingsPayload(await res.json());
-      if (data) {
-        const merged = mergeWithDefaults(data);
-        next = next ? { ...next, ...merged } : merged;
-      }
-    }
-  } catch (err) {
-    console.warn('[appSettings] POST /api/settings/reset failed:', err?.message || err);
+  if (serverKeys.length > 0) {
+    remoteResult = await postSettings('/api/settings/reset', { keys: serverKeys });
   }
 
-  if (!next) {
-    const patch = {};
-    for (const key of list) {
-      if (key in CRITICAL_DEFAULTS) patch[key] = CRITICAL_DEFAULTS[key];
-    }
-    const cached = readCachedSettings() || {};
-    next = mergeWithDefaults({ ...cached, ...patch });
+  let next;
+  if (effectiveMode === RUNTIME_MODES.WEB_SERVER) {
+    next = remoteResult ? mergeWithDefaults(remoteResult) : cached;
+  } else if (effectiveMode === RUNTIME_MODES.DESKTOP_LOCAL) {
+    const base = localResult ? mergeWithDefaults(localResult) : cached;
+    next = remoteResult
+      ? mergeSettingsForMode(base, remoteResult, RUNTIME_MODES.DESKTOP_LOCAL)
+      : base;
+  } else {
+    const base = localResult
+      ? mergeSettingsForMode(localResult, cached, RUNTIME_MODES.DESKTOP_REMOTE)
+      : cached;
+    next = remoteResult
+      ? mergeSettingsForMode(base, remoteResult, RUNTIME_MODES.DESKTOP_REMOTE)
+      : base;
   }
 
   writeCachedSettings(next);
@@ -1032,18 +1371,25 @@ export async function resetAppSettings(keys = null) {
 
 /**
  * Subscribe to settings changes from any source (desktop bridge, another tab, local save).
+ * In desktop-remote mode, bridge payloads only contain local keys; server keys are taken
+ * from the cached merged view so a local change can never wipe remote settings.
+ *
+ * @param {(settings: object, source: string) => void} callback
+ * @param {{ mode?: string }} [options]
  * @returns {() => void} unsubscribe
  */
-export function onSettingsChanged(callback) {
+export function onSettingsChanged(callback, { mode } = {}) {
   if (typeof callback !== 'function') return () => {};
   const cleanups = [];
-
   const bridge = getDesktopSettingsBridge();
+  const effectiveMode = normalizeMode(mode, bridge);
+
   if (bridge?.onChanged) {
     try {
       const off = bridge.onChanged((payload) => {
         Promise.resolve(unwrapSettingsPayload(payload)).then((data) => {
-          const merged = mergeWithDefaults(data || readCachedSettings() || {});
+          const cached = mergeWithDefaults(readCachedSettings() || {});
+          const merged = mergeSettingsForMode(data || cached, cached, effectiveMode);
           writeCachedSettings(merged);
           callback(merged, 'desktop');
         });
@@ -1057,12 +1403,21 @@ export function onSettingsChanged(callback) {
   if (typeof window !== 'undefined') {
     const onCustom = (event) => {
       const detail = event?.detail;
-      if (detail?.settings) callback(mergeWithDefaults(detail.settings), detail.source || 'local');
+      if (!detail?.settings) return;
+      const cached = mergeWithDefaults(readCachedSettings() || {});
+      callback(
+        mergeSettingsForMode(mergeWithDefaults(detail.settings), cached, effectiveMode),
+        detail.source || 'local'
+      );
     };
     const onStorage = (event) => {
       if (event?.key !== CACHE_KEY || !event.newValue) return;
       try {
-        callback(mergeWithDefaults(JSON.parse(event.newValue)), 'storage');
+        const cached = mergeWithDefaults(readCachedSettings() || {});
+        callback(
+          mergeSettingsForMode(mergeWithDefaults(JSON.parse(event.newValue)), cached, effectiveMode),
+          'storage'
+        );
       } catch {}
     };
     window.addEventListener('aniflix:settings-changed', onCustom);
@@ -1078,23 +1433,37 @@ export function onSettingsChanged(callback) {
   };
 }
 
-/** Settings-only import/export payload used by the backup category. */
-export function buildSettingsExport(settings) {
+/**
+ * Settings-only export used by the backup category. When a mode is supplied, only keys
+ * visible in that mode are included so a web backup does not carry desktop-only values.
+ */
+export function buildSettingsExport(settings, { mode = null } = {}) {
+  const merged = mergeWithDefaults(settings || {});
+  const keys = mode ? SETTING_KEYS.filter(key => isSettingVisible(key, mode)) : SETTING_KEYS;
+  const filtered = {};
+  for (const key of keys) filtered[key] = merged[key];
   return {
     type: 'aniflix-app-settings',
-    version: 1,
+    version: 2,
+    mode: mode || null,
     exportedAt: new Date().toISOString(),
-    settings: mergeWithDefaults(settings || {})
+    settings: filtered
   };
 }
 
-/** Returns only the recognised settings contained in an exported JSON payload. */
-export function parseSettingsExport(json) {
+/**
+ * Returns only the recognised settings contained in an exported JSON payload.
+ * Keys not visible in the current mode are skipped, so importing a desktop backup into
+ * the web UI cannot overwrite hidden desktop settings.
+ */
+export function parseSettingsExport(json, { mode = null } = {}) {
   if (!json || typeof json !== 'object') return null;
   const source = json.settings && typeof json.settings === 'object' ? json.settings : json;
   const patch = {};
   for (const key of SETTING_KEYS) {
-    if (key in source) patch[key] = source[key];
+    if (!(key in source)) continue;
+    if (mode && !isSettingVisible(key, mode)) continue;
+    patch[key] = source[key];
   }
   return Object.keys(patch).length > 0 ? patch : null;
 }

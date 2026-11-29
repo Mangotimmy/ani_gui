@@ -10,11 +10,11 @@ function collectAppSettings() {
   }
 }
 
-function applyImportedAppSettings(candidate) {
+function applyImportedAppSettings(candidate, mode = null) {
   if (!candidate || typeof candidate !== 'object') return;
   try {
     // Fire-and-forget: the settings store persists through the desktop bridge or REST.
-    const promise = saveAppSettings(candidate);
+    const promise = saveAppSettings(candidate, { mode });
     if (promise && typeof promise.catch === 'function') promise.catch(() => {});
   } catch {}
 }
@@ -183,7 +183,7 @@ export function downloadBackupFile(content, fileName, mimeType = 'text/plain') {
 /**
  * Restores user data from parsed JSON backup
  */
-export function restoreFromJson(jsonObj) {
+export function restoreFromJson(jsonObj, { mode = null } = {}) {
   if (!jsonObj) return false;
 
   if (Array.isArray(jsonObj.favorites)) {
@@ -200,9 +200,9 @@ export function restoreFromJson(jsonObj) {
   }
   // Apply the 63-key application settings (both the top-level and legacy nested shapes).
   if (jsonObj.appSettings && typeof jsonObj.appSettings === 'object') {
-    applyImportedAppSettings(jsonObj.appSettings);
+    applyImportedAppSettings(jsonObj.appSettings, mode);
   } else if (jsonObj.settings?.appSettings && typeof jsonObj.settings.appSettings === 'object') {
-    applyImportedAppSettings(jsonObj.settings.appSettings);
+    applyImportedAppSettings(jsonObj.settings.appSettings, mode);
   }
   if (jsonObj.playbackProgress && typeof jsonObj.playbackProgress === 'object') {
     for (const [k, v] of Object.entries(jsonObj.playbackProgress)) {
@@ -218,7 +218,7 @@ export function restoreFromJson(jsonObj) {
 /**
  * Restores user data from XML string
  */
-export function restoreFromXml(xmlStr) {
+export function restoreFromXml(xmlStr, { mode = null } = {}) {
   try {
     const parser = new DOMParser();
     const doc = parser.parseFromString(xmlStr, 'text/xml');
@@ -236,7 +236,7 @@ export function restoreFromXml(xmlStr) {
     const appSettingsRaw = doc.querySelector('Settings > AppSettingsJson')?.textContent;
     if (appSettingsRaw) {
       try {
-        applyImportedAppSettings(JSON.parse(appSettingsRaw));
+        applyImportedAppSettings(JSON.parse(appSettingsRaw), mode);
       } catch {}
     }
 

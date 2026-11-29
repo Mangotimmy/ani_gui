@@ -220,8 +220,10 @@ function createProgram(gl, vertexSource, fragmentSource) {
  * @param {{ canvas?: HTMLCanvasElement, video?: HTMLVideoElement, sharpness?: number }} options
  * @returns {{ isSupported: boolean, isReady: () => boolean, start: () => void, stop: () => void, setSharpness: (value: number) => void, dispose: () => void }}
  */
-export function createFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
+function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
   const api = {
+    backend: 'webgl2',
+    hasFrame: false,
     isSupported: false,
     isReady: () => Boolean(initialized && hasSourceTexture && !disposed),
     start: () => {},
@@ -296,7 +298,7 @@ export function createFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
         stencil: false,
         premultipliedAlpha: false,
         preserveDrawingBuffer: false,
-        powerPreference: 'high-performance',
+        powerPreference: isMobileRuntime() ? 'default' : 'high-performance',
         desynchronized: true
       });
       if (!gl) return false;
@@ -438,6 +440,7 @@ export function createFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
       if (rcasUniforms.sharpness) gl.uniform1f(rcasUniforms.sharpness, currentSharpness);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
+      api.hasFrame = true;
       consecutiveFailures = 0;
     } catch (err) {
       fail(err);
@@ -519,6 +522,217 @@ export function createFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
   }
 
   return api;
+}
+
+// ---------------------------------------------------------------------------
+// Backend detection + mobile Canvas2D "FSR Lite" fallback
+// ---------------------------------------------------------------------------
+
+const MOBILE_UA = /iPhone|iPad|iPod|Android|Mobile/i;
+
+function isMobileRuntime() {
+  if (typeof navigator === 'undefined') return false;
+  if (MOBILE_UA.test(navigator.userAgent || '')) return true;
+  try {
+    return Boolean(window.matchMedia?.('(pointer: coarse)')?.matches);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Probe a throwaway canvas so a failed WebGL2 attempt does not lock the visible canvas into
+ * WebGL mode (a canvas can never switch from webgl2 to 2d). When the video is already
+ * decodable we also test a real texImage2D(video) upload; iOS can expose WebGL2 yet reject
+ * video textures, in which case Canvas2D is the reliable path.
+ *
+ * @returns {'webgl2'|'canvas2d'|'none'}
+ */
+export function detectFsrBackend({ video = null } = {}) {
+  if (typeof document === 'undefined') return 'none';
+  try {
+    const probe = document.createElement('canvas');
+    const gl = probe.getContext('webgl2', {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: 'default',
+      failIfMajorPerformanceCaveat: false
+    });
+    if (gl) {
+      try {
+        const texture = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+        const w = Math.max(1, Math.round(video?.videoWidth || 1));
+        const h = Math.max(1, Math.round(video?.videoHeight || 1));
+        if (video && video.readyState >= 2 && video.videoWidth > 1) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]));
+        }
+        try { gl.deleteTexture(texture); } catch {}
+        try { gl.getExtension?.('WEBGL_lose_context')?.loseContext?.(); } catch {}
+        return 'webgl2';
+      } catch {
+        return 'canvas2d';
+      }
+    }
+  } catch {
+    // fall through to Canvas2D
+  }
+
+  try {
+    const probe = document.createElement('canvas');
+    if (probe.getContext('2d')) return 'canvas2d';
+  } catch {}
+
+  return 'none';
+}
+
+function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
+  let ctx = null;
+  let running = false;
+  let disposed = false;
+  let rafId = null;
+  let lastDrawAt = 0;
+  let currentSharpness = Math.min(1, Math.max(0, Number(sharpness) || 0));
+  const mobile = isMobileRuntime();
+  const maxOutputHeight = mobile ? 1080 : 1440;
+  const dprCap = mobile ? 1.25 : 1.5;
+  const frameIntervalMs = mobile ? 1000 / 30 : 1000 / 45;
+
+  const api = {
+    backend: 'canvas2d',
+    hasFrame: false,
+    isSupported: false,
+    start: () => {},
+    stop: () => {},
+    setSharpness: () => {},
+    dispose: () => {}
+  };
+
+  function applyFilter() {
+    if (!canvas) return;
+    const contrast = 1 + currentSharpness * 0.18;
+    const saturate = 1 + currentSharpness * 0.06;
+    canvas.style.filter = currentSharpness > 0.01
+      ? `contrast(${contrast.toFixed(3)}) saturate(${saturate.toFixed(3)})`
+      : 'none';
+  }
+
+  function sizeTargets() {
+    const vw = Math.round(video?.videoWidth || 0);
+    const vh = Math.round(video?.videoHeight || 0);
+    if (vw < 2 || vh < 2) return false;
+    const dpr = Math.min(dprCap, Math.max(1, window.devicePixelRatio || 1));
+    const visibleHeight = Math.max(1, Math.round(canvas.clientHeight || video.clientHeight || vh));
+    const wantedHeight = Math.min(maxOutputHeight, Math.round(visibleHeight * dpr));
+    const scale = Math.max(1, Math.min(2, wantedHeight / vh));
+    const nextW = Math.max(2, Math.round(vw * scale));
+    const nextH = Math.max(2, Math.round(vh * scale));
+    if (canvas.width !== nextW) canvas.width = nextW;
+    if (canvas.height !== nextH) canvas.height = nextH;
+    return true;
+  }
+
+  function draw(now = 0) {
+    if (!running || disposed || !ctx) return;
+    if (now - lastDrawAt >= frameIntervalMs) {
+      lastDrawAt = now;
+      try {
+        if (sizeTargets() && video && video.readyState >= 2) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          api.hasFrame = true;
+        }
+      } catch {
+        // CORS-tainted video / iOS canvas limit: stop the fallback and restore native video.
+        api.isSupported = false;
+        api.hasFrame = false;
+        running = false;
+        try { canvas.style.filter = 'none'; } catch {}
+        return;
+      }
+    }
+    if (running && !disposed) rafId = requestAnimationFrame(draw);
+  }
+
+  try {
+    ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    api.isSupported = Boolean(ctx);
+  } catch {
+    api.isSupported = false;
+  }
+  if (!ctx) return api;
+
+  api.setSharpness = (value) => {
+    currentSharpness = Math.min(1, Math.max(0, Number(value) || 0));
+    applyFilter();
+  };
+
+  api.start = () => {
+    if (disposed || running || !ctx) return;
+    running = true;
+    applyFilter();
+    rafId = requestAnimationFrame(draw);
+  };
+
+  api.stop = () => {
+    running = false;
+    if (rafId !== null) {
+      try { cancelAnimationFrame(rafId); } catch {}
+      rafId = null;
+    }
+  };
+
+  api.dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    try { api.stop(); } catch {}
+    try { canvas.style.filter = 'none'; } catch {}
+    try { canvas.width = 0; canvas.height = 0; } catch {}
+    ctx = null;
+    api.hasFrame = false;
+    api.isSupported = false;
+  };
+
+  return api;
+}
+
+/**
+ * Create the best available upscaler for this device.
+ * Tier 1: WebGL2 EASU+RCAS (real FSR 1.0).
+ * Tier 2: Canvas2D high-quality upscale + CSS sharpening ("FSR Lite"; iOS/Android-safe).
+ * Tier 3: unsupported (caller keeps the native <video> visible and shows a notice).
+ */
+export function createFsrUpscaler({ canvas, video, sharpness = 0.5, forceBackend = '' } = {}) {
+  const backend = forceBackend || detectFsrBackend({ video });
+
+  if (backend === 'webgl2') {
+    const webgl = createWebGlFsrUpscaler({ canvas, video, sharpness });
+    if (webgl.isSupported) return webgl;
+    try { webgl.dispose(); } catch {}
+  }
+
+  if (backend === 'canvas2d' || backend === 'webgl2') {
+    const fallback = createCanvas2dUpscaler({ canvas, video, sharpness });
+    if (fallback.isSupported) return fallback;
+    try { fallback.dispose(); } catch {}
+  }
+
+  return {
+    backend: 'none',
+    hasFrame: false,
+    isSupported: false,
+    start: () => {},
+    stop: () => {},
+    setSharpness: () => {},
+    dispose: () => {}
+  };
 }
 
 export default createFsrUpscaler;

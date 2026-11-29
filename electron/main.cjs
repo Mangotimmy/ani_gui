@@ -281,6 +281,10 @@ let tray = null;
 let isQuitting = false;
 let quitCacheCleared = false;
 let backendProcess = null;
+// True only when this Electron app spawned the utilityProcess backend itself. Reusing an
+// external server on :3001 or ANIFLIX_SERVER_URL means the backend is remote from the
+// settings-persistence point of view (desktop-host settings must stay hidden).
+let backendOwned = false;
 let respawnTimer = null;
 let respawnTimes = [];
 let backendStatus = {
@@ -672,6 +676,7 @@ function spawnBackendWorker() {
   }
 
   backendProcess = child;
+  backendOwned = true;
   setBackendStatus('starting', 'Backend worker spawned.', { pid: child.pid || null });
 
   if (child.stdout) {
@@ -890,8 +895,47 @@ function broadcastSettingsChanged(options = {}) {
   return payload;
 }
 
+// Legacy keys that still live in settings.json (GPU profile, MPV profile, zoom, source
+// cookies, ...). The renderer's scoped save sends these to the local store in desktop modes;
+// main must persist them even though they are outside the 63 managed keys.
+function sanitizeLegacyPatch(patch = {}) {
+  const clean = {};
+  if (!patch || typeof patch !== 'object') return clean;
+
+  if (patch.gpuProfile !== undefined && ['igpu', 'standard', 'software'].includes(patch.gpuProfile)) {
+    clean.gpuProfile = patch.gpuProfile;
+  }
+  if (patch.enableUpscale !== undefined) clean.enableUpscale = Boolean(patch.enableUpscale);
+  if (patch.enableBackdropBlur !== undefined) clean.enableBackdropBlur = Boolean(patch.enableBackdropBlur);
+  if (patch.mpvProfile !== undefined && ['igpu', 'high-quality'].includes(patch.mpvProfile)) {
+    clean.mpvProfile = patch.mpvProfile;
+  }
+  if (patch.uiScale !== undefined && Number.isFinite(Number(patch.uiScale))) {
+    clean.uiScale = Math.max(0.6, Math.min(2.0, Number(patch.uiScale)));
+  }
+  if (patch.bahamutCookie !== undefined) clean.bahamutCookie = String(patch.bahamutCookie || '').trim();
+  if (patch.enabledSources && typeof patch.enabledSources === 'object') {
+    clean.enabledSources = { ...patch.enabledSources };
+  }
+  if (patch.enableWebEmbedFallback !== undefined) {
+    clean.enableWebEmbedFallback = Boolean(patch.enableWebEmbedFallback);
+  }
+  if (patch.customEmbedTemplate !== undefined) {
+    clean.customEmbedTemplate = String(patch.customEmbedTemplate || '').trim();
+  }
+  if (patch.theme !== undefined) clean.theme = String(patch.theme);
+  return clean;
+}
+
+const LEGACY_MANAGED_KEYS = [
+  'gpuProfile', 'enableUpscale', 'enableBackdropBlur', 'mpvProfile', 'uiScale',
+  'bahamutCookie', 'enabledSources', 'enableWebEmbedFallback', 'customEmbedTemplate', 'theme'
+];
+
 function applySettingsPatch(patch) {
-  const clean = sanitizeAppSettings(patch || {});
+  const cleanApp = sanitizeAppSettings(patch || {});
+  const cleanLegacy = sanitizeLegacyPatch(patch || {});
+  const clean = { ...cleanApp, ...cleanLegacy };
   const changed = Object.keys(clean);
 
   if (changed.length === 0) {
@@ -928,9 +972,10 @@ function applySettingsPatch(patch) {
 function resetSettings(keys) {
   const currentRaw = readRawSettings();
   const requested = typeof keys === 'string' ? [keys] : keys;
+  const allManagedKeys = [...Object.keys(DEFAULT_APP_SETTINGS), ...LEGACY_MANAGED_KEYS];
   const managedReset = Array.isArray(requested) && requested.length > 0
-    ? requested.filter(key => Object.prototype.hasOwnProperty.call(DEFAULT_APP_SETTINGS, key))
-    : Object.keys(DEFAULT_APP_SETTINGS);
+    ? requested.filter(key => allManagedKeys.includes(key))
+    : allManagedKeys;
 
   for (const key of managedReset) {
     delete currentRaw[key];
@@ -1164,7 +1209,19 @@ ipcMain.handle('desktop:get-auto-launch', () => ({
   enabled: Boolean(appSettings.autoLaunchAtLogin)
 }));
 
+function getRuntimeInfo() {
+  const usingRemote = Boolean(process.env.ANIFLIX_SERVER_URL);
+  const backendMode = usingRemote ? 'remote' : (backendOwned ? 'local' : 'external');
+  return {
+    isDesktop: true,
+    backendMode,
+    serverUrl: getTargetUrl(),
+    isLocalBackend: backendOwned && !usingRemote
+  };
+}
+
 ipcMain.handle('backend:status', () => getBackendStatus());
+ipcMain.handle('desktop:get-runtime-info', () => getRuntimeInfo());
 
 // Direct renderer -> utilityProcess channel (the UI normally talks to the worker's HTTP
 // server, but diagnostics/control calls can use the message port without a network hop).
@@ -1191,7 +1248,8 @@ const DESKTOP_RPC_METHODS = {
   setSettings: (params) => applySettingsPatch((params && params.patch) || params || {}).settings,
   openDevTools: () => openDevTools(),
   selectFolder: (params) => selectFolder(params ? params.defaultPath : undefined),
-  getAutoLaunch: () => ({ enabled: Boolean(appSettings.autoLaunchAtLogin) })
+  getAutoLaunch: () => ({ enabled: Boolean(appSettings.autoLaunchAtLogin) }),
+  getRuntimeInfo: () => getRuntimeInfo()
 };
 
 ipcMain.handle('desktop:rpc', async (_event, method, params) => {

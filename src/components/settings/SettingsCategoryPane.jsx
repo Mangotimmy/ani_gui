@@ -17,6 +17,7 @@ export default function SettingsCategoryPane({
   onPickPath,
   lang = 'zh-TW',
   emptyMessage = '此分類目前沒有可調整的設定。',
+  notice = null,
   searchMode = false,
   children
 }) {
@@ -41,6 +42,12 @@ export default function SettingsCategoryPane({
           </div>
         </div>
       </div>
+
+      {notice && (
+        <div className="mb-3 rounded-xl border border-amber-700/40 bg-amber-950/30 px-3 py-2 text-[11px] leading-relaxed text-amber-200 break-words">
+          {notice}
+        </div>
+      )}
 
       {fields.length > 0 && (
         <div className="space-y-2">

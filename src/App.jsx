@@ -33,7 +33,8 @@ import {
   checkFavoritesForNewAiring,
   applyTrayNotificationSetting
 } from './utils/notifications';
-import { loadAppSettings, saveAppSettings, onSettingsChanged } from './utils/appSettings';
+import { loadAppSettings, saveAppSettings, onSettingsChanged, getCachedAppSettings } from './utils/appSettings';
+import { RUNTIME_MODES, resolveRuntimeMode } from './utils/deployment';
 import { getAnimeCoverUrl } from './utils/image';
 import { pickAnimeTitle } from './utils/titles';
 
@@ -220,7 +221,10 @@ function hasHomeCache() {
   const [isLoading, setIsLoading] = useState(() => !hasHomeCache());
   // Declared early: quickYears/availableFutureYears below read them during render.
   const [futureYears, setFutureYears] = useState([]);
-  const [isDesktopShell, setIsDesktopShell] = useState(false);
+  const [isDesktopShell, setIsDesktopShell] = useState(() => (
+    typeof window !== 'undefined' && Boolean(window.aniflixDesktop?.isDesktop)
+  ));
+  const [desktopRuntime, setDesktopRuntime] = useState(null);
 
   // Today's airing episodes for the announcement ticker (refreshed every 30 min)
   const [todayAiring, setTodayAiring] = useState([]);
@@ -244,6 +248,17 @@ function hasHomeCache() {
     setIsDesktopShell(true);
     document.body.classList.add('desktop-shell');
     if (desktop.platform === 'darwin') document.body.classList.add('desktop-shell-mac');
+
+    // Ask main whether this Electron shell owns a local worker or talks to a remote server.
+    // This is more reliable than using the server's own `isElectron` flag (another Electron
+    // instance could be remote too).
+    const runtimeApi = desktop.desktop?.getRuntimeInfo;
+    if (typeof runtimeApi === 'function') {
+      Promise.resolve(runtimeApi())
+        .then((info) => { if (info) setDesktopRuntime(info); })
+        .catch(() => {});
+    }
+
     return () => {
       document.body.classList.remove('desktop-shell', 'desktop-shell-mac');
     };
@@ -714,7 +729,40 @@ function hasHomeCache() {
   const [settingsInitialTab, setSettingsInitialTab] = useState('content');
   const [isSetupWizardOpen, setIsSetupWizardOpen] = useState(false);
   const [isDownloadedFilesOpen, setIsDownloadedFilesOpen] = useState(false);
-  const [serverInfo, setServerInfo] = useState({ isContainer: false, platform: 'win32' });
+  const [serverInfo, setServerInfo] = useState({
+    loaded: false,
+    isContainer: false,
+    platform: 'win32',
+    isElectron: false,
+    serverMode: null
+  });
+  const [runtimeFallback, setRuntimeFallback] = useState(null);
+
+  const detectedRuntimeMode = useMemo(() => resolveRuntimeMode({
+    desktopShell: isDesktopShell,
+    desktopRuntime,
+    serverInfo
+  }), [isDesktopShell, desktopRuntime, serverInfo]);
+
+  const runtimeMode = detectedRuntimeMode === RUNTIME_MODES.DETECTING && runtimeFallback
+    ? runtimeFallback
+    : detectedRuntimeMode;
+
+  const runtimeModeRef = useRef(runtimeMode);
+  runtimeModeRef.current = runtimeMode;
+
+  // If the desktop bridge/backend probe never answers (backend down), fall back after 2.5s
+  // so Settings is not stuck on "detecting".
+  useEffect(() => {
+    if (detectedRuntimeMode !== RUNTIME_MODES.DETECTING) {
+      setRuntimeFallback(null);
+      return undefined;
+    }
+    const timer = setTimeout(() => {
+      setRuntimeFallback(isDesktopShell ? RUNTIME_MODES.DESKTOP_LOCAL : RUNTIME_MODES.WEB_SERVER);
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [detectedRuntimeMode, isDesktopShell]);
 
   const handleOpenSettings = (tab = 'content') => {
     setSettingsInitialTab(tab);
@@ -722,17 +770,33 @@ function hasHomeCache() {
   };
 
   useEffect(() => {
-    fetch('/api/system/info')
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    fetch('/api/system/info', { signal: controller.signal })
       .then(r => r.json())
       .then(data => {
         if (data.success) {
           setServerInfo({
+            loaded: true,
             isContainer: Boolean(data.isContainer),
-            platform: data.platform || 'win32'
+            platform: data.platform || 'win32',
+            isElectron: Boolean(data.isElectron),
+            serverMode: data.serverMode || null,
+            osName: data.osName || '',
+            hostname: data.hostname || ''
           });
+        } else {
+          setServerInfo(prev => ({ ...prev, loaded: true }));
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setServerInfo(prev => ({ ...prev, loaded: true }));
+      })
+      .finally(() => clearTimeout(timer));
+    return () => {
+      clearTimeout(timer);
+      try { controller.abort(); } catch {}
+    };
   }, []);
 
   // Downloader Real-Time State (SSE)
@@ -759,7 +823,7 @@ function hasHomeCache() {
   });
 
   // ---- 63-key application settings (mirror of shared/settings.defaults.cjs) ----
-  const [appSettings, setAppSettings] = useState(null);
+  const [appSettings, setAppSettings] = useState(() => getCachedAppSettings());
   const [backendToast, setBackendToast] = useState(null);
   const startupPageAppliedRef = useRef(false);
   const appSettingsStateRef = useRef(null);
@@ -792,7 +856,7 @@ function hasHomeCache() {
 
     if (persistSettingsTimerRef.current) clearTimeout(persistSettingsTimerRef.current);
     persistSettingsTimerRef.current = setTimeout(() => {
-      saveAppSettings(patch)
+      saveAppSettings(patch, { mode: runtimeModeRef.current })
         .then((merged) => {
           if (!merged) return;
           const mergedState = { ...(appSettingsStateRef.current || {}), ...merged };
@@ -803,11 +867,12 @@ function hasHomeCache() {
     }, 200);
   }, []);
 
-  // Load settings once on mount; also react to changes from the desktop bridge / other tabs.
+  // Load settings for the resolved runtime mode; re-run when desktop-local/remote is known.
   useEffect(() => {
+    if (runtimeMode === RUNTIME_MODES.DETECTING) return undefined;
     let cancelled = false;
 
-    loadAppSettings()
+    loadAppSettings({ mode: runtimeMode })
       .then((loaded) => {
         if (cancelled || !loaded) return;
         handleUpdateAppSettings(loaded, { persisted: true });
@@ -824,14 +889,39 @@ function hasHomeCache() {
       if (cancelled || !next) return;
       if (source === 'save') return; // local saves already apply the server response
       handleUpdateAppSettings(next, { persisted: true });
-    });
+    }, { mode: runtimeMode });
 
     return () => {
       cancelled = true;
       if (persistSettingsTimerRef.current) clearTimeout(persistSettingsTimerRef.current);
       try { unsubscribe?.(); } catch {}
     };
-  }, [handleUpdateAppSettings]);
+  }, [handleUpdateAppSettings, runtimeMode]);
+
+  // Desktop-local only: hydrate legacy GPU/MPV profile from the local settings.json. Remote
+  // server values must never overwrite this client's Electron flags.
+  useEffect(() => {
+    if (runtimeMode !== RUNTIME_MODES.DESKTOP_LOCAL) return undefined;
+    let cancelled = false;
+    fetch('/api/settings')
+      .then(r => r.json())
+      .then((d) => {
+        if (cancelled || !d?.success) return;
+        setGpuSettings(prev => {
+          const merged = {
+            ...prev,
+            ...(d.gpuProfile !== undefined ? { gpuProfile: d.gpuProfile } : {}),
+            ...(d.enableUpscale !== undefined ? { enableUpscale: d.enableUpscale } : {}),
+            ...(d.enableBackdropBlur !== undefined ? { enableBackdropBlur: d.enableBackdropBlur } : {}),
+            ...(d.mpvProfile !== undefined ? { mpvProfile: d.mpvProfile } : {})
+          };
+          try { localStorage.setItem('aniflix_gpu_settings', JSON.stringify(merged)); } catch {}
+          return merged;
+        });
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [runtimeMode]);
 
   // uiLanguage <-> currentLang (two-way sync; each direction stops when values match).
   useEffect(() => {
@@ -842,7 +932,7 @@ function hasHomeCache() {
 
   useEffect(() => {
     if (!appSettings?.uiLanguage || appSettings.uiLanguage === currentLang) return;
-    saveAppSettings({ uiLanguage: currentLang })
+    saveAppSettings({ uiLanguage: currentLang }, { mode: runtimeModeRef.current })
       .then((merged) => { if (merged) setAppSettings(prev => ({ ...(prev || {}), ...merged })); })
       .catch(() => {});
   }, [currentLang]);
@@ -926,11 +1016,22 @@ function hasHomeCache() {
       toastTimer = setTimeout(() => setBackendToast(null), 4000);
     };
 
+    const runtimeApi = desktop?.desktop?.getRuntimeInfo;
+    const refreshRuntime = () => {
+      if (typeof runtimeApi !== 'function') return;
+      Promise.resolve(runtimeApi())
+        .then((info) => { if (info) setDesktopRuntime(info); })
+        .catch(() => {});
+    };
+
     let offStatus = null;
     if (typeof onBackendStatus === 'function') {
       offStatus = onBackendStatus((status) => {
         const state = typeof status === 'string' ? status : status?.state || status?.status;
         if (!state) return;
+        // The worker may have been spawned after the first getRuntimeInfo() call (fast
+        // startup draws the window before the fork finishes). Re-read ownership on ready.
+        if (state === 'ready') refreshRuntime();
         const wasDown = lastState === 'error' || lastState === 'disconnected' || lastState === 'offline';
         if (state === 'ready' && wasDown) {
           showToast(currentLang.startsWith('zh') ? '已重新連線至後端服務' : 'Reconnected to the backend service');
@@ -1035,19 +1136,9 @@ function hasHomeCache() {
         if (d.success) {
           if (d.downloadDir) setDownloadDir(d.downloadDir);
           if (d.uiScale && !localStorage.getItem("aniflix_ui_scale")) { handleUpdateUiScale(d.uiScale); }
-          setGpuSettings(prev => {
-            const merged = {
-              ...prev,
-              ...(d.gpuProfile !== undefined ? { gpuProfile: d.gpuProfile } : {}),
-              ...(d.enableUpscale !== undefined ? { enableUpscale: d.enableUpscale } : {}),
-              ...(d.enableBackdropBlur !== undefined ? { enableBackdropBlur: d.enableBackdropBlur } : {}),
-              ...(d.mpvProfile !== undefined ? { mpvProfile: d.mpvProfile } : {})
-            };
-            try {
-              localStorage.setItem('aniflix_gpu_settings', JSON.stringify(merged));
-            } catch {}
-            return merged;
-          });
+          // GPU profile/upscale/MPV profile are client-side (Electron flags / local MPV);
+          // never hydrate them from a remote server's settings. The local mirror below is
+          // initialized from localStorage and updated only by this client's own controls.
         }
       })
       .catch(() => {});
@@ -1800,7 +1891,7 @@ function hasHomeCache() {
 
     // 2. Persist through the shared settings store (desktop bridge when present, REST otherwise).
     try {
-      const merged = await saveAppSettings(settings);
+      const merged = await saveAppSettings(settings, { mode: runtimeModeRef.current });
       if (merged) {
         setAppSettings(prev => ({ ...(prev || {}), ...merged }));
         if (merged.downloadDir) setDownloadDir(merged.downloadDir);
@@ -2719,6 +2810,7 @@ function hasHomeCache() {
             activeDownloadsCount={downloadTasks.length}
             appSettings={appSettings}
             onUpdateAppSettings={handleUpdateAppSettings}
+            runtimeMode={runtimeMode}
             uiScale={uiScale}
             onUpdateUiScale={handleUpdateUiScale}
             theme={theme}

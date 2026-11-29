@@ -70,7 +70,7 @@ function SelectControl({ settingKey, meta, value, onChange }) {
       id={`setting-control-${settingKey}`}
       value={String(value ?? '')}
       onChange={(event) => onChange(event.target.value)}
-      className="min-w-[190px] max-w-[260px] bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] cursor-pointer"
+      className="w-full sm:w-auto sm:min-w-[190px] sm:max-w-[260px] bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] cursor-pointer"
     >
       {(meta.options || []).map((option) => (
         <option key={option.value} value={option.value}>{option.label}</option>
@@ -86,7 +86,7 @@ function NumberControl({ settingKey, meta, value, onChange }) {
   const numeric = Number(value);
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex items-center gap-2 w-full sm:w-auto">
       <input
         id={`setting-control-${settingKey}`}
         type="number"
@@ -99,7 +99,7 @@ function NumberControl({ settingKey, meta, value, onChange }) {
           const next = event.target.value === '' ? 0 : Number(event.target.value);
           if (Number.isFinite(next)) onChange(next);
         }}
-        className="w-28 bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914]"
+        className="w-full sm:w-28 bg-zinc-950 border border-zinc-700 rounded-xl px-3 py-2 text-xs text-white font-mono focus:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914]"
       />
       {meta.unit && <span className="text-[11px] text-zinc-400 font-mono">{meta.unit}</span>}
     </div>

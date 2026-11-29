@@ -380,3 +380,26 @@ body.aniflix-pause-animations .animate-marquee {
     animation-play-state: paused !important;
   }
 }
+
+/* ─── Mobile safe-area helpers ─────────────────────────────────────────────── */
+.settings-safe-footer {
+  padding-bottom: max(0.625rem, env(safe-area-inset-bottom));
+}
+
+.player-safe-bottom {
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+}
+
+/* Keep long server paths / URLs from forcing a horizontal scrollbar on phones. */
+.break-anywhere {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+@media (max-width: 380px) {
+  /* Footer actions become full-width rows instead of crushing the labels. */
+  .settings-safe-footer button {
+    flex: 1 1 45%;
+    justify-content: center;
+  }
+}

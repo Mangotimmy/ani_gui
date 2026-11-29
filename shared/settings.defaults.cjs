@@ -236,6 +236,104 @@ const RESTART_REQUIRED_KEYS = [
   'enableDohDns'
 ];
 
+// Where each setting is applied/stored. The Settings UI uses this map to hide settings that
+// do not exist in the current runtime mode (browser/server vs Electron desktop):
+//   client       - browser/player preference, meaningful in every mode
+//   desktop      - needs the Electron desktop shell (tray, auto-launch, Chromium flags)
+//   desktop-host - needs the *local* Electron backend worker (cache dir, proxy env, thread pool)
+//   server       - applied and stored by the active Express backend
+const SETTING_SCOPE = {
+  // startup & tray
+  autoLaunchAtLogin: 'desktop',
+  startMinimizedToTray: 'desktop',
+  fastStartupPreload: 'desktop',
+  startupPage: 'client',
+  closeButtonAction: 'desktop',
+  showTrayNotifications: 'desktop',
+
+  // performance & GPU
+  hardwareVideoDecode: 'desktop',
+  gpuRasterization: 'desktop',
+  compactRamMode: 'client',
+  maxV8HeapMB: 'desktop',
+  workerThreadPoolSize: 'desktop-host',
+  pauseAnimationsInBackground: 'client',
+  enableFsrUpscaling: 'client',
+  fsrSharpness: 'client',
+  fsrAutoEnableBelow1080p: 'client',
+
+  // cache & storage
+  posterCacheLimitMB: 'desktop-host',
+  metadataCacheTtlHours: 'desktop-host',
+  hlsMaxBufferSeconds: 'client',
+  hlsBackBufferSeconds: 'client',
+  clearCacheOnExit: 'desktop-host',
+  customCacheDirectory: 'desktop-host',
+
+  // player / skip / subtitles / audio
+  defaultQuality: 'client',
+  defaultPlaybackSpeed: 'client',
+  autoPlayNextEpisode: 'client',
+  rememberPlaybackPosition: 'client',
+  autoResumeThresholdPercent: 'client',
+  doubleClickFullscreen: 'client',
+  skipIntroSeconds: 'client',
+  skipOutroSeconds: 'client',
+  autoSkipIntro: 'client',
+  arrowKeySeekSeconds: 'client',
+  longPressFastForwardSpeed: 'client',
+  mouseWheelAction: 'client',
+  defaultSubtitleLang: 'client',
+  autoConvertSubtitlesTradSimp: 'client',
+  subtitleFontSize: 'client',
+  subtitleTextColor: 'client',
+  subtitleBgOpacity: 'client',
+  subtitleSyncOffsetMs: 'client',
+  defaultVolume: 'client',
+  volumeBoostPercent: 'client',
+  normalizeAudioLoudness: 'client',
+  preferredAudioLang: 'client',
+  pauseAudioOnMinimizeToTray: 'desktop',
+  muteOnFocusLost: 'client',
+
+  // sources
+  primary5dmDomain: 'server',
+  autoConvertSearchTradToSimp: 'server',
+  autoSourceFallback: 'server',
+  sourcePriorityOrder: 'server',
+  resolverTimeoutMs: 'server',
+  circuitBreakerCooldownMinutes: 'server',
+
+  // network
+  proxyMode: 'desktop-host',
+  customProxyUrl: 'desktop-host',
+  customUserAgent: 'server',
+  enableDohDns: 'desktop-host',
+  maxStreamRetryCount: 'server',
+  shareSessionCookiesWithResolver: 'server',
+
+  // downloads & UI
+  downloadDir: 'server',
+  maxConcurrentDownloads: 'server',
+  downloadSpeedLimitMBps: 'server',
+  autoEmbedSubtitlesInDownload: 'server',
+  showPerformanceHud: 'client',
+  uiLanguage: 'client'
+};
+
+const LEGACY_SETTING_SCOPE = {
+  gpuProfile: 'desktop',
+  enableUpscale: 'desktop',
+  enableBackdropBlur: 'desktop',
+  mpvProfile: 'server',
+  uiScale: 'desktop',
+  bahamutCookie: 'server',
+  enabledSources: 'server',
+  enableWebEmbedFallback: 'server',
+  customEmbedTemplate: 'server',
+  theme: 'client'
+};
+
 const SETTING_KEYS = Object.keys(DEFAULT_APP_SETTINGS);
 
 function coerceSettingValue(key, value) {
@@ -313,6 +411,8 @@ module.exports = {
   LEGACY_DEFAULTS,
   RESTART_REQUIRED_KEYS,
   SETTING_KEYS,
+  SETTING_SCOPE,
+  LEGACY_SETTING_SCOPE,
   coerceSettingValue,
   sanitizeAppSettings,
   mergeWithDefaults

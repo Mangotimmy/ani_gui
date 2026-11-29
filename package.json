@@ -21,6 +21,7 @@
     "build": "vite build",
     "start": "node server/index.js",
     "verify:server": "node scripts/verify-fixes.mjs",
+    "verify:settings": "node scripts/verify-settings-modes.mjs",
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
     "desktop:start": "electron electron/main.cjs",
     "desktop:build": "npm run build && electron-builder --publish always",

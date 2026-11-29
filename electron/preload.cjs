@@ -52,6 +52,12 @@ contextBridge.exposeInMainWorld('aniflixDesktop', {
 
   // --- Desktop integration ---------------------------------------------------------
   desktop: {
+    /**
+     * Where this shell's backend lives: { isDesktop, backendMode: 'local'|'remote'|'external',
+     * serverUrl, isLocalBackend }. Used by the settings UI to separate local client settings
+     * from remote server settings.
+     */
+    getRuntimeInfo: () => ipcRenderer.invoke('desktop:get-runtime-info'),
     /** Native directory picker. Resolves to the chosen folder path or null. */
     selectFolder: (defaultPath) => ipcRenderer.invoke('desktop:select-folder', defaultPath),
     relaunch: () => ipcRenderer.invoke('desktop:relaunch'),
