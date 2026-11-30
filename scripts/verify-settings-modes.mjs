@@ -188,6 +188,11 @@ check('runtime mode resolution (client shell vs backend host)', () => {
   assert.equal(deployment.resolveRuntimeMode({ desktopShell: true, desktopRuntime: { backendMode: 'remote' } }), 'desktop-remote');
   assert.equal(deployment.resolveRuntimeMode({ desktopShell: true, serverInfo: { loaded: true, isElectron: true } }), 'desktop-local');
   assert.equal(deployment.resolveRuntimeMode({ desktopShell: true, desktopRuntime: null, serverInfo: { loaded: false } }), 'detecting');
+  assert.equal(deployment.resolveRuntimeMode({
+    desktopShell: true,
+    desktopRuntime: { backendMode: 'starting' },
+    serverInfo: { loaded: true, isElectron: false }
+  }), 'detecting');
   return 'web/local/remote/detecting';
 });
 

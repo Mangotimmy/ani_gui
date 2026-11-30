@@ -576,7 +576,6 @@ function setBackendStatus(state, message = '', extra = {}) {
   sendToRenderer('backend:status', backendStatus);
 
   if (state === 'ready') {
-    backendErrorPageShown = false;
     if (pendingWindowShow) {
       pendingWindowShow = false;
       revealMainWindow();
@@ -663,6 +662,9 @@ function handleWorkerMessage(child, message) {
         pid: message.pid || child.pid || backendStatus.pid,
         attempt: 0
       });
+      // Recovery is driven by the owned worker, never by whatever happens to listen on the
+      // port. The error page itself does not auto-navigate to 127.0.0.1.
+      recoverFromBackendError();
       break;
     case 'fatal':
       appendBackendLog('fatal', String(message.error || 'Backend worker crashed'));
@@ -937,6 +939,15 @@ function showBackendErrorPage(message = '') {
     console.error('Could not load backend error page:', err.message);
   });
   return true;
+}
+
+function recoverFromBackendError() {
+  if (!backendErrorPageShown || !mainWindow || mainWindow.isDestroyed()) return;
+  backendErrorPageShown = false;
+  console.log(`[backend] Owned backend recovered; loading ${getTargetUrl()}`);
+  mainWindow.loadURL(getTargetUrl()).catch((err) => {
+    console.error('Could not load AniFlix after backend recovery:', err.message);
+  });
 }
 
 function applyUiScale(win) {

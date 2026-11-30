@@ -3,9 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <!-- The embedded backend may still be respawning. Retry automatically; once it answers,
-       this page is replaced by the real AniFlix UI. -->
-  <meta http-equiv="refresh" content="2;url=http://127.0.0.1:3001/" />
+  <!-- The main process watches its OWN worker and navigates back to the UI when that worker
+       reports ready. Do not auto-navigate to the port here: it could be another server. -->
   <title>AniFlix - 內建後端啟動失敗</title>
   <style>
     :root { color-scheme: dark; }
@@ -59,7 +58,7 @@
       text-decoration: none;
       cursor: pointer;
     }
-    a.primary { background: #e50914; border-color: #e50914; color: #fff; }
+    .primary { background: #e50914; border-color: #e50914; color: #fff; }
     .hint { margin-top: 14px; color: #71717a; font-size: 11px; }
   </style>
 </head>
@@ -68,13 +67,12 @@
     <h1>AniFlix 內建後端沒有啟動</h1>
     <p>
       這個 App 應該自己啟動內建後端，不需要另外執行 server。現在後端沒有在
-      <code>127.0.0.1:3001</code> 回應，頁面會每 2 秒自動重試。
+      <code>127.0.0.1:3001</code> 回應；App 會持續重試，成功後自動回到介面。
     </p>
     <div id="reason" class="reason">正在讀取錯誤原因…</div>
     <div id="log" class="log"></div>
     <div class="actions">
-      <a class="primary" href="http://127.0.0.1:3001/">立即重試</a>
-      <button type="button" onclick="location.reload()">重新載入錯誤頁</button>
+      <button type="button" class="primary" onclick="location.reload()">重新檢查</button>
     </div>
     <div class="hint">若持續失敗，請關閉 App 後重新開啟；詳細日誌在下方路徑。</div>
   </main>
