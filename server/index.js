@@ -1735,7 +1735,20 @@ app.use((err, req, res, next) => {
 // embedded backend is loopback-only; web/Docker keep the historical 0.0.0.0 behaviour.
 const BIND_HOST = process.env.ANIFLIX_BIND_HOST || '0.0.0.0';
 const httpServer = http.createServer(app);
-httpServer.listen(PORT, BIND_HOST, () => {
-  console.log(`🎬 AniFlix server running on http://${BIND_HOST}:${PORT}`);
+const serverReady = new Promise((resolve, reject) => {
+  httpServer.once('listening', () => {
+    console.log(`🎬 AniFlix server running on http://${BIND_HOST}:${PORT}`);
+    resolve({ host: BIND_HOST, port: PORT });
+  });
+  httpServer.once('error', (err) => {
+    console.error(`AniFlix server failed to listen on ${BIND_HOST}:${PORT}:`, err.message);
+    reject(err);
+  });
+  httpServer.listen(PORT, BIND_HOST);
 });
+// The web entrypoint does not await this; keep a rejected port bind from becoming an
+// unhandled rejection. The Electron worker awaits it and reports a fatal error instead.
+serverReady.catch(() => {});
+
+export { httpServer, serverReady };
 

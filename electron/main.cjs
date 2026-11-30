@@ -338,6 +338,8 @@ const pendingWorkerRpc = new Map();
 let ownedBackendReady = null;
 let backendReusedExternal = false;
 let backendErrorPageShown = false;
+let targetLoadStarted = false;
+let pendingTargetLoad = false;
 
 function resetOwnedBackendReady() {
   let resolveReady;
@@ -580,6 +582,7 @@ function setBackendStatus(state, message = '', extra = {}) {
       pendingWindowShow = false;
       revealMainWindow();
     }
+    if (pendingTargetLoad) loadBackendTarget(mainWindow);
   }
 }
 
@@ -941,13 +944,25 @@ function showBackendErrorPage(message = '') {
   return true;
 }
 
+function loadBackendTarget(win = mainWindow) {
+  if (!win || win.isDestroyed()) return false;
+  pendingTargetLoad = false;
+  if (!targetLoadStarted) {
+    targetLoadStarted = true;
+    attachLoadRetry(win, getTargetUrl());
+    return true;
+  }
+  win.loadURL(getTargetUrl()).catch((err) => {
+    console.error('Could not load AniFlix target:', err.message);
+  });
+  return true;
+}
+
 function recoverFromBackendError() {
   if (!backendErrorPageShown || !mainWindow || mainWindow.isDestroyed()) return;
   backendErrorPageShown = false;
   console.log(`[backend] Owned backend recovered; loading ${getTargetUrl()}`);
-  mainWindow.loadURL(getTargetUrl()).catch((err) => {
-    console.error('Could not load AniFlix after backend recovery:', err.message);
-  });
+  loadBackendTarget(mainWindow);
 }
 
 function applyUiScale(win) {
@@ -1451,7 +1466,19 @@ function createWindow(options = {}) {
   const targetUrl = getTargetUrl();
   console.log(`Loading AniFlix interface from: ${targetUrl}`);
 
-  attachLoadRetry(win, targetUrl);
+  targetLoadStarted = false;
+  pendingTargetLoad = true;
+  if (backendStatus.state === 'ready') {
+    pendingTargetLoad = false;
+    targetLoadStarted = true;
+    attachLoadRetry(win, targetUrl);
+  } else {
+    // Show a local splash instead of pointing Chromium at port 3001 before our own worker
+    // owns it. This prevents a packaged app from displaying an unrelated external server.
+    win.loadFile(path.join(__dirname, 'loading.html')).catch((err) => {
+      console.error('Could not load startup splash:', err.message);
+    });
+  }
 
   win.once('ready-to-show', () => {
     applyUiScale(win);
@@ -1461,15 +1488,15 @@ function createWindow(options = {}) {
     }
     if (backendStatus.state === 'ready') {
       revealMainWindow();
+      if (pendingTargetLoad) loadBackendTarget(win);
     } else if (backendStatus.state === 'error') {
       // Do not leave the user with Chromium's blank network error page.
       showBackendErrorPage(backendStatus.message);
       revealMainWindow();
     } else {
-      // fastStartupPreload: the worker may still be binding the loopback port. Hold the
-      // window back instead of flashing Chromium's network error page, and reveal it when
-      // the backend reports ready (with a safety timeout below).
-      pendingWindowShow = true;
+      // fastStartupPreload: show the local splash while our worker binds loopback. The real
+      // UI is loaded only after the owned worker reports ready.
+      revealMainWindow();
     }
   });
 

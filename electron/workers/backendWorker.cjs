@@ -175,7 +175,13 @@ async function boot() {
     throw new Error(`Backend entry not found: ${serverEntry}`);
   }
 
-  await import(pathToFileURL(serverEntry).href);
+  const serverModule = await import(pathToFileURL(serverEntry).href);
+  // Do not report ready until the HTTP socket is actually listening. Reporting after the
+  // module import alone makes EADDRINUSE look successful and can attach the UI to whoever
+  // already owns port 3001.
+  if (serverModule && serverModule.serverReady) {
+    await serverModule.serverReady;
+  }
 
   post({ type: 'ready', pid: process.pid, port: Number(process.env.PORT || 3001) });
   console.log(`[backendWorker] Backend server loaded from ${serverEntry}`);
