@@ -3,6 +3,7 @@
 #   1. Modern Dark-Themed Desktop GUI Window (Default when run with no CLI action args or with -Gui / -UI)
 #   2. Interactive Console TUI Menu (-Tui)
 #   3. Full CLI Automation with Update-ProjectVersion function & extended Git/Tag/Push options
+#   4. Remote synchronisation (fetch --all --tags --prune --prune-tags), commit targeting & tag re-build
 #
 # Examples:
 #   .\scripts\git-push-tag.ps1                                 # Opens interactive Desktop GUI (or TUI fallback)
@@ -13,6 +14,10 @@
 #   .\scripts\git-push-tag.ps1 prerelease -PreId rc            # Bump pre-release (e.g. 2.7.6-rc.1)
 #   .\scripts\git-push-tag.ps1 2.8.0 -VersionOnly              # Only update version in package.json / lock / changelog
 #   .\scripts\git-push-tag.ps1 patch -ForceTag -DryRun         # Preview overwriting tag in dry-run mode
+#   .\scripts\git-push-tag.ps1 2.7.5 -TargetCommit 9fceb02 -NoCommit -FetchFirst
+#                                                              # Re-tag an OLD commit (no version change, tag only)
+#                                                              # and re-push refs/tags to rebuild GitHub Actions artifacts
+#   .\scripts\git-push-tag.ps1 -DeleteTag v2.7.5               # Delete tag locally + remote + GitHub Release
 
 [CmdletBinding()]
 param (
@@ -55,6 +60,10 @@ param (
     [switch]$BuildFirst,
 
     [string]$DeleteTag = "",
+
+    [string]$TargetCommit = "",
+
+    [switch]$FetchFirst,
 
     [Alias("UI")]
     [switch]$Gui,
@@ -121,6 +130,75 @@ function Invoke-GitCommand {
     } finally {
         $ErrorActionPreference = $prevEap
     }
+}
+
+# ============================================================================
+# 1b. Remote Synchronisation & GitHub Helpers
+# ============================================================================
+function Sync-GitRemoteState {
+    param (
+        [string]$RemoteName = "",
+        [scriptblock]$Logger = $null
+    )
+    $writeLog = {
+        param([string]$Msg, [string]$Color = "White")
+        if ($Logger) { & $Logger $Msg $Color }
+        else { Write-Host $Msg -ForegroundColor $Color }
+    }
+
+    $fetchArgs = if ($RemoteName) {
+        @("fetch", $RemoteName, "--tags", "--prune", "--prune-tags")
+    } else {
+        @("fetch", "--all", "--tags", "--prune", "--prune-tags")
+    }
+
+    & $writeLog "↻ Syncing remote refs & tags (git fetch --all --tags --prune --prune-tags)..." "Cyan"
+    $res = Invoke-GitCommand -GitArgs $fetchArgs -IgnoreError
+
+    if (-not $res.Success) {
+        $fallbackArgs = if ($RemoteName) {
+            @("fetch", $RemoteName, "--tags", "--prune")
+        } else {
+            @("fetch", "--all", "--tags", "--prune")
+        }
+        $fallbackRes = Invoke-GitCommand -GitArgs $fallbackArgs -IgnoreError
+        if ($fallbackRes.Success) {
+            & $writeLog "⚠ --prune-tags unsupported by this git build; used '--tags --prune' fallback." "Yellow"
+            $res = $fallbackRes
+        }
+    }
+
+    if ($res.Success) {
+        & $writeLog "✔ Remote refs & tags synchronised (tags deleted on the web are pruned locally)." "Green"
+    } else {
+        & $writeLog "⚠ Fetch failed (offline or missing credentials) — continuing with cached refs." "Yellow"
+        if ($res.Output) { & $writeLog "   $($res.Output -split '\r?\n' | Select-Object -First 3)" "Yellow" }
+    }
+
+    return [PSCustomObject]@{
+        Success = $res.Success
+        Output  = $res.Output
+    }
+}
+
+function Get-RemoteWebUrl {
+    param ([string]$RemoteName = "origin")
+    $res = Invoke-GitCommand -GitArgs @("remote", "get-url", $RemoteName) -IgnoreError
+    $url = ($res.Output -split '\r?\n' | Select-Object -First 1)
+    if (-not $url) { return "" }
+    $url = $url.Trim()
+
+    # scp-like syntax: git@github.com:owner/repo.git
+    if ($url -match '^[^@]+@([^:]+):(.+)$') {
+        $hostPart = $Matches[1]
+        $pathPart = $Matches[2] -replace '\.git$', ''
+        return "https://$hostPart/$($pathPart.TrimEnd('/'))"
+    }
+    # https://host/owner/repo(.git)
+    if ($url -match '^(https?://[^/]+)/(.+?)(?:\.git)?/?$') {
+        return ("$($Matches[1])/$($Matches[2] -replace '\.git$', '')").TrimEnd('/')
+    }
+    return ""
 }
 
 # ============================================================================
@@ -233,6 +311,36 @@ function Get-GitStatusSummary {
         Invoke-GitCommand -GitArgs @("log", "--pretty=format:* %s (%h)", "-n", "15") -IgnoreError
     }
 
+    # ---- Recent commit history with tag decorations (last 30) ----
+    $historyRes = Invoke-GitCommand -GitArgs @("log", "-n", "30", "--pretty=format:%h|%ad|%d|%s", "--date=short") -IgnoreError
+    $recentCommits = @()
+    $historyLines = @()
+    foreach ($line in ($historyRes.Output -split '\r?\n' | Where-Object { $_.Trim() })) {
+        $parts = $line -split '\|', 4
+        if ($parts.Count -lt 2) { continue }
+        $hash = $parts[0].Trim()
+        $dateText = $parts[1].Trim()
+        $decorations = if ($parts.Count -gt 2) { [string]$parts[2] } else { "" }
+        $subject = if ($parts.Count -gt 3) { [string]$parts[3] } else { "" }
+
+        $tagMatch = [Regex]::Match($decorations, 'tag:\s*([^,)\s]+)')
+        $foundTag = if ($tagMatch.Success) { $tagMatch.Groups[1].Value.Trim() } else { "" }
+        $tagDisplay = if ($foundTag) { $foundTag } else { "[⚠️ NO TAG]" }
+
+        $display = "$hash | $dateText | $tagDisplay | $subject"
+        $recentCommits += [PSCustomObject]@{
+            Hash       = $hash
+            ShortHash  = $hash
+            Date       = $dateText
+            Tag        = $foundTag
+            TagDisplay = $tagDisplay
+            Subject    = $subject
+            Display    = $display
+            IsTagged   = [bool]$foundTag
+        }
+        $historyLines += $display
+    }
+
     return [PSCustomObject]@{
         CurrentVersion = Get-CurrentProjectVersion
         Branch         = $branchName
@@ -243,6 +351,9 @@ function Get-GitStatusSummary {
         Tags           = $tagsList
         LatestTag      = $latestTag
         CommitNotes    = $notesRes.Output
+        RecentCommits  = $recentCommits
+        HistoryLines   = $historyLines
+        HistoryText    = ($historyLines -join "`r`n")
     }
 }
 
@@ -382,6 +493,8 @@ function Invoke-GitReleaseWorkflow {
         [bool]$OnlyUpdateVersion = $false,
         [bool]$DoBuildFirst = $false,
         [bool]$IsDryRun = $false,
+        [string]$TargetCommitHash = "",
+        [bool]$DoFetchFirst = $false,
         [scriptblock]$Logger = $null
     )
 
@@ -399,6 +512,39 @@ function Invoke-GitReleaseWorkflow {
         & $writeLog "[DRY-RUN MODE] Previewing actions only — no files or git refs will be mutated." "Yellow"
     }
 
+    # Step 0: Optional remote synchronisation
+    if ($DoFetchFirst) {
+        if (-not $IsDryRun) {
+            [void](Sync-GitRemoteState -Logger $Logger)
+        } else {
+            & $writeLog "[Dry-Run] Would run: git fetch --all --tags --prune --prune-tags" "Yellow"
+        }
+    }
+
+    # Step 0b: Resolve the target commit (retag mode when it is not HEAD)
+    $requestedHash = if ($TargetCommitHash -and $TargetCommitHash.Trim() -and $TargetCommitHash.Trim() -ne "HEAD") {
+        $TargetCommitHash.Trim()
+    } else { "" }
+
+    $headHash = (Invoke-GitCommand -GitArgs @("rev-parse", "HEAD") -IgnoreError).Output.Trim()
+
+    $cleanTargetHash = if ($requestedHash) {
+        $verify = Invoke-GitCommand -GitArgs @("rev-parse", "--verify", "$requestedHash^{commit}") -IgnoreError
+        if (-not $verify.Success -or -not $verify.Output) {
+            throw "Invalid or unknown target commit '$requestedHash'. Verify the hash locally or re-run with -FetchFirst."
+        }
+        $verify.Output.Trim()
+    } else {
+        $headHash
+    }
+    $shortTarget = if ($cleanTargetHash -and $cleanTargetHash.Length -gt 7) { $cleanTargetHash.Substring(0, 7) } else { $cleanTargetHash }
+    $isRetagMode = [bool]($requestedHash -and $headHash -and ($cleanTargetHash -ne $headHash))
+
+    if ($isRetagMode) {
+        & $writeLog "🎯 Retag mode: release tag will be attached to $shortTarget (HEAD is $($headHash.Substring(0, 7)))." "Cyan"
+        & $writeLog "   → package.json is NOT modified, no commit is created, the branch is NOT pushed." "Cyan"
+    }
+
     # Step 1: Verify Git repo
     $gitSummary = Get-GitStatusSummary
     $targetBranch = if ($BranchName) { $BranchName } else { $gitSummary.Branch }
@@ -407,14 +553,33 @@ function Invoke-GitReleaseWorkflow {
 
     # Step 2: Update Version Files
     & $writeLog "[2/5] Processing version update ($VersionMode)..." "Cyan"
-    $verResult = Update-ProjectVersion `
-        -VersionOrBump $VersionMode `
-        -CustomVersion $CustomVersion `
-        -PreReleaseId $PreReleaseId `
-        -UpdateChangelog:$DoUpdateChangelog `
-        -ReleaseNotes $gitSummary.CommitNotes `
-        -DryRun:$IsDryRun `
-        -Logger $Logger
+    if ($isRetagMode) {
+        $currentVerForTag = Get-CurrentProjectVersion
+        $computedVer = Get-CalculatedVersion -CurrentVersion $currentVerForTag -Mode $VersionMode -CustomVersion $CustomVersion -PreReleaseId $PreReleaseId
+        if ($computedVer -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+            throw "Invalid target SemVer version: '$computedVer'. Expected X.Y.Z or X.Y.Z-tag.N"
+        }
+        $verResult = [PSCustomObject]@{
+            PreviousVersion = $currentVerForTag
+            TargetVersion   = $computedVer
+            TagName         = "v$computedVer"
+            Changed         = $false
+            UpdatedFiles    = @()
+        }
+        & $writeLog "ℹ [Retag] Version files untouched (keeping package.json at v$currentVerForTag)." "Yellow"
+        if ($DoUpdateChangelog) { & $writeLog "ℹ [Retag] CHANGELOG.md not modified in retag mode." "Yellow" }
+        if ($DoBuildFirst) { & $writeLog "ℹ [Retag] Vite build skipped in retag mode." "Yellow" }
+        if ($DoCommit) { & $writeLog "ℹ [Retag] Stage & Commit ignored — HEAD must stay unchanged." "Yellow" }
+    } else {
+        $verResult = Update-ProjectVersion `
+            -VersionOrBump $VersionMode `
+            -CustomVersion $CustomVersion `
+            -PreReleaseId $PreReleaseId `
+            -UpdateChangelog:$DoUpdateChangelog `
+            -ReleaseNotes $gitSummary.CommitNotes `
+            -DryRun:$IsDryRun `
+            -Logger $Logger
+    }
 
     $tagName = $verResult.TagName
 
@@ -425,8 +590,8 @@ function Invoke-GitReleaseWorkflow {
         return $verResult
     }
 
-    # Optional pre-release build verification
-    if ($DoBuildFirst) {
+    # Optional pre-release build verification (never in retag mode)
+    if ($DoBuildFirst -and -not $isRetagMode) {
         & $writeLog "[Build] Running frontend production build (vite build)..." "Cyan"
         if (-not $IsDryRun) {
             $viteScript = Join-Path $RootDir "node_modules\vite\bin\vite.js"
@@ -446,54 +611,66 @@ function Invoke-GitReleaseWorkflow {
 
     # Step 3: Stage & Commit
     & $writeLog "[3/5] Checking working tree & staging changes..." "Cyan"
-    $statusCheck = Invoke-GitCommand -GitArgs @("status", "--porcelain") -IgnoreError
-    $hasDirtyFiles = [bool]($statusCheck.Output)
-
-    if ($DoCommit -and ($hasDirtyFiles -or ($IsDryRun -and $verResult.Changed))) {
-        $finalCommitMsg = if ($CommitMessage -and $CommitMessage.Trim()) {
-            $CommitMessage.Trim().Replace("{version}", $verResult.TargetVersion).Replace("{tag}", $tagName)
-        } else {
-            "chore(release): $tagName"
-        }
-        if (-not $IsDryRun) {
-            [void](Invoke-GitCommand -GitArgs @("add", "-A"))
-            [void](Invoke-GitCommand -GitArgs @("commit", "-m", $finalCommitMsg))
-            & $writeLog "✔ Committed all changes: `"$finalCommitMsg`"" "Green"
-        } else {
-            & $writeLog "[Dry-Run] Would run: git add -A && git commit -m `"$finalCommitMsg`"" "Yellow"
-        }
-    } elseif (-not $DoCommit) {
-        & $writeLog "⚠ Skipping git commit (-NoCommit specified)." "Yellow"
+    if ($isRetagMode) {
+        & $writeLog "ℹ [Retag] Commit step skipped — the tag is placed directly on $shortTarget." "Yellow"
     } else {
-        & $writeLog "✔ Working tree is already clean." "Green"
+        $statusCheck = Invoke-GitCommand -GitArgs @("status", "--porcelain") -IgnoreError
+        $hasDirtyFiles = [bool]($statusCheck.Output)
+
+        if ($DoCommit -and ($hasDirtyFiles -or ($IsDryRun -and $verResult.Changed))) {
+            $finalCommitMsg = if ($CommitMessage -and $CommitMessage.Trim()) {
+                $CommitMessage.Trim().Replace("{version}", $verResult.TargetVersion).Replace("{tag}", $tagName)
+            } else {
+                "chore(release): $tagName"
+            }
+            if (-not $IsDryRun) {
+                [void](Invoke-GitCommand -GitArgs @("add", "-A"))
+                [void](Invoke-GitCommand -GitArgs @("commit", "-m", $finalCommitMsg))
+                & $writeLog "✔ Committed all changes: `"$finalCommitMsg`"" "Green"
+            } else {
+                & $writeLog "[Dry-Run] Would run: git add -A && git commit -m `"$finalCommitMsg`"" "Yellow"
+            }
+        } elseif (-not $DoCommit) {
+            & $writeLog "⚠ Skipping git commit (-NoCommit specified)." "Yellow"
+        } else {
+            & $writeLog "✔ Working tree is already clean." "Green"
+        }
     }
 
-    # Step 4: Git Tag
+    # Release notes used inside the annotated tag message
+    $releaseNotesText = if ($isRetagMode) {
+        (Invoke-GitCommand -GitArgs @("log", "-n", "15", "--pretty=format:* %s (%h)", $cleanTargetHash) -IgnoreError).Output
+    } else {
+        $gitSummary.CommitNotes
+    }
+
+    # Step 4: Git Tag (always annotated, always pinned to the resolved commit)
     & $writeLog "[4/5] Managing Git tag $tagName..." "Cyan"
     if ($DoTag) {
         $existingTagCheck = Invoke-GitCommand -GitArgs @("tag", "-l", $tagName) -IgnoreError
         $tagAlreadyExists = ($existingTagCheck.Output -split '\r?\n' | Where-Object { $_.Trim() -eq $tagName }).Count -gt 0
 
         if ($tagAlreadyExists -and -not $ForceTagOverwrite) {
-            & $writeLog "⚠ Tag '$tagName' already exists (enable Force Tag Overwrite to replace it)." "Yellow"
+            & $writeLog "⚠ Tag '$tagName' already exists (enable Force Tag Overwrite / -ForceTag to replace it)." "Yellow"
         } else {
-            $notesForTag = if ($gitSummary.CommitNotes) { "`n`nCommits in this release:`n$($gitSummary.CommitNotes)" } else { "" }
-            $fullTagMessage = "Release $tagName$notesForTag"
+            $notesForTag = if ($releaseNotesText) { "`n`nCommits in this release:`n$releaseNotesText" } else { "" }
+            $targetLine = if ($isRetagMode) { "`n`nTarget commit: $cleanTargetHash (re-tag / rebuild trigger)." } else { "" }
+            $fullTagMessage = "Release $tagName$targetLine$notesForTag"
             if (-not $IsDryRun) {
                 $tmpFile = Join-Path $RootDir ".tmp_tag_msg.txt"
                 try {
                     [System.IO.File]::WriteAllText($tmpFile, $fullTagMessage, $Utf8NoBom)
                     $tagArgs = @("tag", "-a")
                     if ($ForceTagOverwrite) { $tagArgs += "-f" }
-                    $tagArgs += @($tagName, "-F", $tmpFile)
+                    $tagArgs += @($tagName, "-F", $tmpFile, $cleanTargetHash)
                     [void](Invoke-GitCommand -GitArgs $tagArgs)
-                    & $writeLog "✔ $(if ($tagAlreadyExists) { 'Overwrote' } else { 'Created' }) annotated tag: $tagName" "Green"
+                    & $writeLog "✔ $(if ($tagAlreadyExists) { 'Overwrote' } else { 'Created' }) annotated tag: $tagName -> $shortTarget" "Green"
                 } finally {
                     if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue }
                 }
             } else {
                 $forceStr = if ($ForceTagOverwrite) { "-f " } else { "" }
-                & $writeLog "[Dry-Run] Would run: git tag -a ${forceStr}$tagName (with release notes)" "Yellow"
+                & $writeLog "[Dry-Run] Would run: git tag -a ${forceStr}$tagName -F <.tmp_tag_msg.txt> $cleanTargetHash" "Yellow"
             }
         }
     } else {
@@ -503,36 +680,51 @@ function Invoke-GitReleaseWorkflow {
     # Step 5: Git Push
     & $writeLog "[5/5] Pushing to remote '$targetRemote'..." "Cyan"
     if ($DoPush) {
-        if ($DoPullRebase) {
-            & $writeLog "↻ Pulling latest from $targetRemote/$targetBranch (--rebase)..." "Cyan"
+        if ($isRetagMode) {
+            & $writeLog "ℹ [Retag] Branch push and pull --rebase skipped — only the tag ref is updated." "Yellow"
+        } else {
+            if ($DoPullRebase) {
+                & $writeLog "↻ Pulling latest from $targetRemote/$targetBranch (--rebase)..." "Cyan"
+                if (-not $IsDryRun) {
+                    [void](Invoke-GitCommand -GitArgs @("pull", "--rebase", $targetRemote, $targetBranch))
+                    & $writeLog "✔ Rebased onto $targetRemote/$targetBranch." "Green"
+                } else {
+                    & $writeLog "[Dry-Run] Would run: git pull --rebase $targetRemote $targetBranch" "Yellow"
+                }
+            }
+
             if (-not $IsDryRun) {
-                [void](Invoke-GitCommand -GitArgs @("pull", "--rebase", $targetRemote, $targetBranch))
-                & $writeLog "✔ Rebased onto $targetRemote/$targetBranch." "Green"
+                $pushBranchArgs = @("push")
+                if ($ForceGitPush) { $pushBranchArgs += "--force-with-lease" }
+                $pushBranchArgs += @($targetRemote, $targetBranch)
+                [void](Invoke-GitCommand -GitArgs $pushBranchArgs)
+                & $writeLog "✔ Pushed branch '$targetBranch' to '$targetRemote'." "Green"
             } else {
-                & $writeLog "[Dry-Run] Would run: git pull --rebase $targetRemote $targetBranch" "Yellow"
+                $fBranch = if ($ForceGitPush) { "--force-with-lease " } else { "" }
+                & $writeLog "[Dry-Run] Would run: git push ${fBranch}$targetRemote $targetBranch" "Yellow"
             }
         }
 
-        if (-not $IsDryRun) {
-            $pushBranchArgs = @("push")
-            if ($ForceGitPush) { $pushBranchArgs += "--force-with-lease" }
-            $pushBranchArgs += @($targetRemote, $targetBranch)
-            [void](Invoke-GitCommand -GitArgs $pushBranchArgs)
-            & $writeLog "✔ Pushed branch '$targetBranch' to '$targetRemote'." "Green"
-
-            if ($DoTag) {
+        # ---- Tag push: always a FRESH ref push so GitHub Actions re-runs ----
+        if ($DoTag) {
+            if (-not $IsDryRun) {
+                if ($ForceTagOverwrite) {
+                    # 1) Remove the remote tag first (ignore "remote ref does not exist")
+                    [void](Invoke-GitCommand -GitArgs @("push", $targetRemote, "--delete", $tagName) -IgnoreError)
+                    & $writeLog "✔ Deleted remote tag '$tagName' (if it existed) — a brand-new push will re-trigger GitHub Actions." "Green"
+                }
+                # 2) Push the brand-new tag ref
                 $pushTagArgs = @("push")
-                if ($ForceTagOverwrite -or $ForceGitPush) { $pushTagArgs += "--force" }
-                $pushTagArgs += @($targetRemote, $tagName)
+                if ($ForceGitPush -and -not $ForceTagOverwrite) { $pushTagArgs += "--force" }
+                $pushTagArgs += @($targetRemote, "refs/tags/$tagName")
                 [void](Invoke-GitCommand -GitArgs $pushTagArgs)
-                & $writeLog "✔ Pushed tag '$tagName' to '$targetRemote'." "Green"
-            }
-        } else {
-            $fBranch = if ($ForceGitPush) { "--force-with-lease " } else { "" }
-            $fTag = if ($ForceTagOverwrite -or $ForceGitPush) { "--force " } else { "" }
-            & $writeLog "[Dry-Run] Would run: git push ${fBranch}$targetRemote $targetBranch" "Yellow"
-            if ($DoTag) {
-                & $writeLog "[Dry-Run] Would run: git push ${fTag}$targetRemote $tagName" "Yellow"
+                & $writeLog "✔ Pushed tag '$tagName' to '$targetRemote' via refs/tags/$tagName." "Green"
+            } else {
+                if ($ForceTagOverwrite) {
+                    & $writeLog "[Dry-Run] Would run: git push $targetRemote --delete $tagName" "Yellow"
+                }
+                $fTag = if ($ForceGitPush -and -not $ForceTagOverwrite) { "--force " } else { "" }
+                & $writeLog "[Dry-Run] Would run: git push ${fTag}$targetRemote refs/tags/$tagName" "Yellow"
             }
         }
     } else {
@@ -541,6 +733,9 @@ function Invoke-GitReleaseWorkflow {
 
     & $writeLog "============================================================" "Green"
     & $writeLog "🎉 Release Workflow Complete for $tagName!" "Green"
+    if ($isRetagMode) {
+        & $writeLog "   Tag '$tagName' now points at $shortTarget; GitHub Actions will rebuild artifacts." "Green"
+    }
     & $writeLog "============================================================" "Green"
     return $verResult
 }
@@ -550,6 +745,7 @@ function Remove-ProjectGitTag {
         [string]$TagToRemove,
         [string]$RemoteName = "origin",
         [bool]$RemoveFromRemote = $true,
+        [bool]$DeleteWebRelease = $true,
         [bool]$IsDryRun = $false,
         [scriptblock]$Logger = $null
     )
@@ -561,15 +757,88 @@ function Remove-ProjectGitTag {
     $cleanTag = $TagToRemove.Trim()
     if (-not $cleanTag) { throw "Tag name is required." }
 
-    if (-not $IsDryRun) {
-        [void](Invoke-GitCommand -GitArgs @("tag", "-d", $cleanTag) -IgnoreError)
-        & $writeLog "✔ Deleted local tag '$cleanTag'." "Green"
+    $localDeleted = $false
+    $remoteDeleted = $false
+    $webDeleted = $false
+
+    if ($IsDryRun) {
+        & $writeLog "[Dry-Run] Would run: git tag -d $cleanTag" "Yellow"
         if ($RemoveFromRemote) {
-            [void](Invoke-GitCommand -GitArgs @("push", $RemoteName, "--delete", $cleanTag) -IgnoreError)
-            & $writeLog "✔ Deleted remote tag '$cleanTag' on '$RemoteName'." "Green"
+            & $writeLog "[Dry-Run] Would run: git push $RemoteName --delete $cleanTag" "Yellow"
+        }
+        if ($DeleteWebRelease) {
+            & $writeLog "[Dry-Run] Would run: gh release delete $cleanTag --yes (when gh CLI is installed)" "Yellow"
+        }
+        return [PSCustomObject]@{
+            Tag           = $cleanTag
+            LocalDeleted  = $false
+            RemoteDeleted = $false
+            WebDeleted    = $false
+            DryRun        = $true
+        }
+    }
+
+    # 1. Local tag
+    $localCheck = Invoke-GitCommand -GitArgs @("tag", "-l", $cleanTag) -IgnoreError
+    $hasLocal = @($localCheck.Output -split '\r?\n' | Where-Object { $_.Trim() -eq $cleanTag }).Count -gt 0
+    if ($hasLocal) {
+        $delRes = Invoke-GitCommand -GitArgs @("tag", "-d", $cleanTag) -IgnoreError
+        if ($delRes.Success) {
+            $localDeleted = $true
+            & $writeLog "✔ Deleted local tag '$cleanTag'." "Green"
+        } else {
+            & $writeLog "⚠ Could not delete local tag '$cleanTag': $($delRes.Output)" "Yellow"
         }
     } else {
-        & $writeLog "[Dry-Run] Would run: git tag -d $cleanTag && git push $RemoteName --delete $cleanTag" "Yellow"
+        & $writeLog "ℹ Local tag '$cleanTag' does not exist (skipped)." "Cyan"
+    }
+
+    # 2. Remote tag
+    if ($RemoveFromRemote) {
+        $remoteDel = Invoke-GitCommand -GitArgs @("push", $RemoteName, "--delete", $cleanTag) -IgnoreError
+        if ($remoteDel.Success) {
+            $remoteDeleted = $true
+            & $writeLog "✔ Deleted remote tag '$cleanTag' on '$RemoteName'." "Green"
+        } else {
+            & $writeLog "ℹ Remote tag '$cleanTag' was not present on '$RemoteName' (or deletion was rejected)." "Cyan"
+        }
+    }
+
+    # 3. GitHub Release / Draft cleanup
+    if ($DeleteWebRelease) {
+        $ghCommand = Get-Command gh -ErrorAction SilentlyContinue
+        if ($ghCommand) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                $ghOutput = & gh release delete $cleanTag --yes 2>&1
+                $ghExit = $LASTEXITCODE
+            } catch {
+                $ghOutput = $_.Exception.Message
+                $ghExit = 1
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            if ($ghExit -eq 0) {
+                $webDeleted = $true
+                & $writeLog "✔ Deleted GitHub Release '$cleanTag' via gh CLI." "Green"
+            } else {
+                $ghText = ($ghOutput | ForEach-Object { "$_" }) -join " "
+                & $writeLog "ℹ gh release delete '$cleanTag' returned no deletion ($ghText). The Release may not exist." "Cyan"
+            }
+        } else {
+            $repoUrl = Get-RemoteWebUrl -RemoteName $RemoteName
+            $releasesHint = if ($repoUrl) { "$repoUrl/releases" } else { "https://github.com/<owner>/<repo>/releases" }
+            & $writeLog "ℹ gh CLI not found — delete the leftover Release/Draft for '$cleanTag' manually at $releasesHint" "Yellow"
+        }
+    }
+
+    return [PSCustomObject]@{
+        Tag           = $cleanTag
+        LocalDeleted  = $localDeleted
+        RemoteDeleted = $remoteDeleted
+        WebDeleted    = $webDeleted
+        DryRun        = $false
     }
 }
 
@@ -599,8 +868,8 @@ function Show-ReleaseGui {
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = "AniFlix Release & Version Manager — Git Push & Tag UI"
-    $form.Size = New-Object System.Drawing.Size(920, 760)
-    $form.MinimumSize = New-Object System.Drawing.Size(880, 720)
+    $form.Size = New-Object System.Drawing.Size(920, 880)
+    $form.MinimumSize = New-Object System.Drawing.Size(880, 840)
     $form.StartPosition = "CenterScreen"
     $form.BackColor = $bgDark
     $form.ForeColor = $fgWhite
@@ -697,17 +966,37 @@ function Show-ReleaseGui {
     $rbCustom = New-Object System.Windows.Forms.RadioButton
     $rbCustom.Text = "Custom SemVer:"
     $rbCustom.Location = New-Object System.Drawing.Point(16, 160)
-    $rbCustom.Size = New-Object System.Drawing.Size(130, 22)
+    $rbCustom.Size = New-Object System.Drawing.Size(125, 22)
     $rbCustom.Font = $fontNormal
     $grpVersion.Controls.Add($rbCustom)
 
     $txtCustomVer = New-Object System.Windows.Forms.TextBox
-    $txtCustomVer.Location = New-Object System.Drawing.Point(150, 159)
-    $txtCustomVer.Size = New-Object System.Drawing.Size(253, 24)
+    $txtCustomVer.Location = New-Object System.Drawing.Point(145, 159)
+    $txtCustomVer.Size = New-Object System.Drawing.Size(185, 24)
     $txtCustomVer.BackColor = $bgInput
     $txtCustomVer.ForeColor = $fgWhite
     $txtCustomVer.Font = $fontMono
     $grpVersion.Controls.Add($txtCustomVer)
+
+    $btnVerMinus = New-Object System.Windows.Forms.Button
+    $btnVerMinus.Text = "-1"
+    $btnVerMinus.Location = New-Object System.Drawing.Point(334, 158)
+    $btnVerMinus.Size = New-Object System.Drawing.Size(36, 24)
+    $btnVerMinus.BackColor = $bgInput
+    $btnVerMinus.ForeColor = $fgWhite
+    $btnVerMinus.FlatStyle = "Flat"
+    $btnVerMinus.Font = $fontSection
+    $grpVersion.Controls.Add($btnVerMinus)
+
+    $btnVerPlus = New-Object System.Windows.Forms.Button
+    $btnVerPlus.Text = "+1"
+    $btnVerPlus.Location = New-Object System.Drawing.Point(374, 158)
+    $btnVerPlus.Size = New-Object System.Drawing.Size(36, 24)
+    $btnVerPlus.BackColor = $bgInput
+    $btnVerPlus.ForeColor = $fgWhite
+    $btnVerPlus.FlatStyle = "Flat"
+    $btnVerPlus.Font = $fontSection
+    $grpVersion.Controls.Add($btnVerPlus)
 
     $btnVersionOnly = New-Object System.Windows.Forms.Button
     $btnVersionOnly.Text = "⚡ Update Version Files Only (package.json / lock)"
@@ -766,16 +1055,6 @@ function Show-ReleaseGui {
     $cmbRemote.ForeColor = $fgWhite
     $grpOptions.Controls.Add($cmbRemote)
 
-    $btnDeleteTag = New-Object System.Windows.Forms.Button
-    $btnDeleteTag.Text = "🗑️ Delete Tag..."
-    $btnDeleteTag.Location = New-Object System.Drawing.Point(280, 50)
-    $btnDeleteTag.Size = New-Object System.Drawing.Size(136, 26)
-    $btnDeleteTag.BackColor = $bgInput
-    $btnDeleteTag.ForeColor = $fgWhite
-    $btnDeleteTag.FlatStyle = "Flat"
-    $btnDeleteTag.Font = $fontNormal
-    $grpOptions.Controls.Add($btnDeleteTag)
-
     # Checkboxes (2 columns)
     $chkCommit = New-Object System.Windows.Forms.CheckBox
     $chkCommit.Text = "Stage & Commit all changes"
@@ -810,16 +1089,16 @@ function Show-ReleaseGui {
     $grpOptions.Controls.Add($chkChangelog)
 
     $chkForceTag = New-Object System.Windows.Forms.CheckBox
-    $chkForceTag.Text = "Force Overwrite Tag (-f)"
+    $chkForceTag.Text = "Force Overwrite Tag (delete + re-push)"
     $chkForceTag.Location = New-Object System.Drawing.Point(16, 142)
-    $chkForceTag.Size = New-Object System.Drawing.Size(200, 22)
+    $chkForceTag.Size = New-Object System.Drawing.Size(210, 22)
     $chkForceTag.Font = $fontNormal
     $grpOptions.Controls.Add($chkForceTag)
 
     $chkForcePush = New-Object System.Windows.Forms.CheckBox
     $chkForcePush.Text = "Force Push (--force-with-lease)"
-    $chkForcePush.Location = New-Object System.Drawing.Point(224, 142)
-    $chkForcePush.Size = New-Object System.Drawing.Size(195, 22)
+    $chkForcePush.Location = New-Object System.Drawing.Point(230, 142)
+    $chkForcePush.Size = New-Object System.Drawing.Size(190, 22)
     $chkForcePush.Font = $fontNormal
     $grpOptions.Controls.Add($chkForcePush)
 
@@ -846,52 +1125,164 @@ function Show-ReleaseGui {
     $chkDryRun.Checked = [bool]$DryRun
     $grpOptions.Controls.Add($chkDryRun)
 
-    # --- Middle Panel: Git Status & Release Notes Preview ---
+    # --- Target Commit & Existing Tags Manager (new) ---
+    $grpTarget = New-Object System.Windows.Forms.GroupBox
+    $grpTarget.Text = " 3. Target Commit & Existing Tag Manager (re-tag / rebuild) "
+    $grpTarget.Font = $fontSection
+    $grpTarget.ForeColor = $fgWhite
+    $grpTarget.BackColor = $bgCard
+    $grpTarget.Location = New-Object System.Drawing.Point(16, 344)
+    $grpTarget.Size = New-Object System.Drawing.Size(872, 112)
+    $form.Controls.Add($grpTarget)
+
+    $lblTargetCommit = New-Object System.Windows.Forms.Label
+    $lblTargetCommit.Text = "Target Commit:"
+    $lblTargetCommit.Location = New-Object System.Drawing.Point(14, 26)
+    $lblTargetCommit.Size = New-Object System.Drawing.Size(100, 20)
+    $lblTargetCommit.Font = $fontNormal
+    $grpTarget.Controls.Add($lblTargetCommit)
+
+    $cmbTargetCommit = New-Object System.Windows.Forms.ComboBox
+    $cmbTargetCommit.Location = New-Object System.Drawing.Point(116, 23)
+    $cmbTargetCommit.Size = New-Object System.Drawing.Size(460, 24)
+    $cmbTargetCommit.DropDownStyle = "DropDown"
+    $cmbTargetCommit.BackColor = $bgInput
+    $cmbTargetCommit.ForeColor = $fgWhite
+    $cmbTargetCommit.Font = $fontMono
+    [void]$cmbTargetCommit.Items.Add("(HEAD — Latest Commit)")
+    $cmbTargetCommit.SelectedIndex = 0
+    $grpTarget.Controls.Add($cmbTargetCommit)
+
+    $btnQuickRetag = New-Object System.Windows.Forms.Button
+    $btnQuickRetag.Text = "📌 補標舊 Commit 快速設定"
+    $btnQuickRetag.Location = New-Object System.Drawing.Point(584, 22)
+    $btnQuickRetag.Size = New-Object System.Drawing.Size(274, 26)
+    $btnQuickRetag.BackColor = $accentBlue
+    $btnQuickRetag.ForeColor = $fgWhite
+    $btnQuickRetag.FlatStyle = "Flat"
+    $btnQuickRetag.Font = $fontNormal
+    $grpTarget.Controls.Add($btnQuickRetag)
+
+    $lblExistingTags = New-Object System.Windows.Forms.Label
+    $lblExistingTags.Text = "Existing Tags:"
+    $lblExistingTags.Location = New-Object System.Drawing.Point(14, 62)
+    $lblExistingTags.Size = New-Object System.Drawing.Size(100, 20)
+    $lblExistingTags.Font = $fontNormal
+    $grpTarget.Controls.Add($lblExistingTags)
+
+    $cmbExistingTags = New-Object System.Windows.Forms.ComboBox
+    $cmbExistingTags.Location = New-Object System.Drawing.Point(116, 59)
+    $cmbExistingTags.Size = New-Object System.Drawing.Size(300, 24)
+    $cmbExistingTags.DropDownStyle = "DropDownList"
+    $cmbExistingTags.BackColor = $bgInput
+    $cmbExistingTags.ForeColor = $fgWhite
+    $cmbExistingTags.Font = $fontMono
+    $grpTarget.Controls.Add($cmbExistingTags)
+
+    $btnDeleteTag = New-Object System.Windows.Forms.Button
+    $btnDeleteTag.Text = "🗑️ Delete"
+    $btnDeleteTag.Location = New-Object System.Drawing.Point(424, 58)
+    $btnDeleteTag.Size = New-Object System.Drawing.Size(148, 26)
+    $btnDeleteTag.BackColor = $bgInput
+    $btnDeleteTag.ForeColor = $fgWhite
+    $btnDeleteTag.FlatStyle = "Flat"
+    $btnDeleteTag.Font = $fontNormal
+    $grpTarget.Controls.Add($btnDeleteTag)
+
+    $btnRetagHere = New-Object System.Windows.Forms.Button
+    $btnRetagHere.Text = "♻️ Re-tag Here"
+    $btnRetagHere.Location = New-Object System.Drawing.Point(580, 58)
+    $btnRetagHere.Size = New-Object System.Drawing.Size(148, 26)
+    $btnRetagHere.BackColor = $accentGreen
+    $btnRetagHere.ForeColor = [System.Drawing.Color]::Black
+    $btnRetagHere.FlatStyle = "Flat"
+    $btnRetagHere.Font = $fontNormal
+    $grpTarget.Controls.Add($btnRetagHere)
+
+    # --- Middle Panel: History / Changes / Release Notes Preview (tabbed) ---
     $grpPreview = New-Object System.Windows.Forms.GroupBox
-    $grpPreview.Text = " 3. Working Tree Changes & Auto-Generated Commit Notes "
+    $grpPreview.Text = " 4. Commit History, Working Tree Changes & Auto-Generated Commit Notes "
     $grpPreview.Font = $fontSection
     $grpPreview.ForeColor = $fgWhite
     $grpPreview.BackColor = $bgCard
-    $grpPreview.Location = New-Object System.Drawing.Point(16, 344)
+    $grpPreview.Location = New-Object System.Drawing.Point(16, 464)
     $grpPreview.Size = New-Object System.Drawing.Size(872, 145)
     $form.Controls.Add($grpPreview)
+
+    $tabsPreview = New-Object System.Windows.Forms.TabControl
+    $tabsPreview.Location = New-Object System.Drawing.Point(10, 18)
+    $tabsPreview.Size = New-Object System.Drawing.Size(852, 120)
+    $tabsPreview.Font = $fontNormal
+    $grpPreview.Controls.Add($tabsPreview)
+
+    $tabHistory = New-Object System.Windows.Forms.TabPage
+    $tabHistory.Text = "📜 History (last 30)"
+    $tabHistory.BackColor = $bgInput
+    $tabHistory.ForeColor = $fgWhite
+    $tabHistory.Padding = New-Object System.Windows.Forms.Padding(6)
+    $tabsPreview.TabPages.Add($tabHistory)
+
+    $txtHistoryPreview = New-Object System.Windows.Forms.TextBox
+    $txtHistoryPreview.Multiline = $true
+    $txtHistoryPreview.ReadOnly = $true
+    $txtHistoryPreview.ScrollBars = "Vertical"
+    $txtHistoryPreview.Dock = "Fill"
+    $txtHistoryPreview.BorderStyle = "None"
+    $txtHistoryPreview.BackColor = $bgInput
+    $txtHistoryPreview.ForeColor = $fgWhite
+    $txtHistoryPreview.Font = $fontMono
+    $tabHistory.Controls.Add($txtHistoryPreview)
+
+    $tabChanges = New-Object System.Windows.Forms.TabPage
+    $tabChanges.Text = "📂 Working Tree"
+    $tabChanges.BackColor = $bgInput
+    $tabChanges.ForeColor = $fgWhite
+    $tabChanges.Padding = New-Object System.Windows.Forms.Padding(6)
+    $tabsPreview.TabPages.Add($tabChanges)
 
     $txtStatusPreview = New-Object System.Windows.Forms.TextBox
     $txtStatusPreview.Multiline = $true
     $txtStatusPreview.ReadOnly = $true
     $txtStatusPreview.ScrollBars = "Vertical"
-    $txtStatusPreview.Location = New-Object System.Drawing.Point(14, 24)
-    $txtStatusPreview.Size = New-Object System.Drawing.Size(415, 108)
+    $txtStatusPreview.Dock = "Fill"
+    $txtStatusPreview.BorderStyle = "None"
     $txtStatusPreview.BackColor = $bgInput
     $txtStatusPreview.ForeColor = $fgWhite
     $txtStatusPreview.Font = $fontMono
-    $grpPreview.Controls.Add($txtStatusPreview)
+    $tabChanges.Controls.Add($txtStatusPreview)
+
+    $tabNotes = New-Object System.Windows.Forms.TabPage
+    $tabNotes.Text = "🏷️ Since Last Tag"
+    $tabNotes.BackColor = $bgInput
+    $tabNotes.ForeColor = $fgWhite
+    $tabNotes.Padding = New-Object System.Windows.Forms.Padding(6)
+    $tabsPreview.TabPages.Add($tabNotes)
 
     $txtNotesPreview = New-Object System.Windows.Forms.TextBox
     $txtNotesPreview.Multiline = $true
     $txtNotesPreview.ReadOnly = $true
     $txtNotesPreview.ScrollBars = "Vertical"
-    $txtNotesPreview.Location = New-Object System.Drawing.Point(440, 24)
-    $txtNotesPreview.Size = New-Object System.Drawing.Size(418, 108)
+    $txtNotesPreview.Dock = "Fill"
+    $txtNotesPreview.BorderStyle = "None"
     $txtNotesPreview.BackColor = $bgInput
     $txtNotesPreview.ForeColor = $fgWhite
     $txtNotesPreview.Font = $fontMono
-    $grpPreview.Controls.Add($txtNotesPreview)
+    $tabNotes.Controls.Add($txtNotesPreview)
 
     # --- Bottom Panel: Live Output Log ---
     $grpLog = New-Object System.Windows.Forms.GroupBox
-    $grpLog.Text = " 4. Live Execution Output "
+    $grpLog.Text = " 5. Live Execution Output "
     $grpLog.Font = $fontSection
     $grpLog.ForeColor = $fgWhite
     $grpLog.BackColor = $bgCard
-    $grpLog.Location = New-Object System.Drawing.Point(16, 496)
-    $grpLog.Size = New-Object System.Drawing.Size(872, 155)
+    $grpLog.Location = New-Object System.Drawing.Point(16, 617)
+    $grpLog.Size = New-Object System.Drawing.Size(872, 150)
     $form.Controls.Add($grpLog)
 
     $rtbLog = New-Object System.Windows.Forms.RichTextBox
     $rtbLog.ReadOnly = $true
     $rtbLog.Location = New-Object System.Drawing.Point(14, 22)
-    $rtbLog.Size = New-Object System.Drawing.Size(844, 120)
+    $rtbLog.Size = New-Object System.Drawing.Size(844, 118)
     $rtbLog.BackColor = [System.Drawing.Color]::FromArgb(12, 12, 15)
     $rtbLog.ForeColor = $fgWhite
     $rtbLog.Font = $fontMono
@@ -900,8 +1291,8 @@ function Show-ReleaseGui {
 
     # --- Action Buttons Bar ---
     $btnRefresh = New-Object System.Windows.Forms.Button
-    $btnRefresh.Text = "🔄 Refresh Status"
-    $btnRefresh.Location = New-Object System.Drawing.Point(16, 662)
+    $btnRefresh.Text = "🔄 Fetch & Refresh"
+    $btnRefresh.Location = New-Object System.Drawing.Point(16, 775)
     $btnRefresh.Size = New-Object System.Drawing.Size(150, 42)
     $btnRefresh.BackColor = $bgCard
     $btnRefresh.ForeColor = $fgWhite
@@ -911,7 +1302,7 @@ function Show-ReleaseGui {
 
     $btnDryRunExec = New-Object System.Windows.Forms.Button
     $btnDryRunExec.Text = "🔍 Run Dry-Run Preview"
-    $btnDryRunExec.Location = New-Object System.Drawing.Point(178, 662)
+    $btnDryRunExec.Location = New-Object System.Drawing.Point(178, 775)
     $btnDryRunExec.Size = New-Object System.Drawing.Size(210, 42)
     $btnDryRunExec.BackColor = $accentAmber
     $btnDryRunExec.ForeColor = [System.Drawing.Color]::Black
@@ -921,7 +1312,7 @@ function Show-ReleaseGui {
 
     $btnReleaseExec = New-Object System.Windows.Forms.Button
     $btnReleaseExec.Text = "🚀 Execute Release (Version + Commit + Tag + Push)"
-    $btnReleaseExec.Location = New-Object System.Drawing.Point(400, 662)
+    $btnReleaseExec.Location = New-Object System.Drawing.Point(400, 775)
     $btnReleaseExec.Size = New-Object System.Drawing.Size(488, 42)
     $btnReleaseExec.BackColor = $accentRed
     $btnReleaseExec.ForeColor = $fgWhite
@@ -959,6 +1350,8 @@ function Show-ReleaseGui {
     }
 
     $script:currentGitState = $null
+    $script:targetHashList = @("")
+    $script:suppressCommitAutoSet = $false
 
     $updatePreviewLabels = {
         try {
@@ -971,13 +1364,64 @@ function Show-ReleaseGui {
         }
     }
 
+    $getTargetCommitForRun = {
+        $idx = $cmbTargetCommit.SelectedIndex
+        if ($idx -gt 0 -and $idx -lt $script:targetHashList.Count) {
+            return [string]$script:targetHashList[$idx]
+        }
+        $typed = $cmbTargetCommit.Text.Trim()
+        if (-not $typed -or $typed -like "(HEAD*") { return "HEAD" }
+        $firstToken = ($typed -split '\s+')[0]
+        if ($firstToken -match '^[0-9a-fA-F]{4,40}$') { return $firstToken }
+        return "HEAD"
+    }
+
+    $refreshTargetLists = {
+        $script:suppressCommitAutoSet = $true
+        try {
+            $s = $script:currentGitState
+
+            $cmbTargetCommit.Items.Clear()
+            $script:targetHashList = @("")
+            [void]$cmbTargetCommit.Items.Add("(HEAD — Latest Commit)")
+            if ($s -and $s.RecentCommits) {
+                foreach ($c in @($s.RecentCommits | Select-Object -First 30)) {
+                    $tagText = if ($c.Tag) { "[$($c.Tag)]" } else { "[⚠️ NO TAG]" }
+                    $subj = [string]$c.Subject
+                    if ($subj.Length -gt 56) { $subj = $subj.Substring(0, 53) + "..." }
+                    [void]$cmbTargetCommit.Items.Add(("{0}  {1}  {2}" -f $c.Hash, $tagText, $subj))
+                    $script:targetHashList += [string]$c.Hash
+                }
+            }
+            if ($cmbTargetCommit.Items.Count -gt 0) { $cmbTargetCommit.SelectedIndex = 0 }
+
+            $prevTag = $cmbExistingTags.SelectedItem
+            $cmbExistingTags.Items.Clear()
+            if ($s -and $s.Tags) {
+                foreach ($t in @($s.Tags | Select-Object -First 30)) {
+                    [void]$cmbExistingTags.Items.Add([string]$t)
+                }
+            }
+            if ($prevTag -and $cmbExistingTags.Items.Contains($prevTag)) {
+                $cmbExistingTags.SelectedItem = $prevTag
+            } elseif ($cmbExistingTags.Items.Count -gt 0) {
+                $cmbExistingTags.SelectedIndex = 0
+            }
+        } finally {
+            $script:suppressCommitAutoSet = $false
+        }
+    }
+
     $refreshRepoInfo = {
         $script:currentGitState = Get-GitStatusSummary
         $s = $script:currentGitState
         $lblRepoStatus.Text = "Branch: $($s.Branch)   |   Latest Tag: $($s.LatestTag)   |   Modified Files: $($s.ChangedCount)"
+        $txtHistoryPreview.Text = "=== Recent History (last 30 commits) ===" + "`r`n" +
+            "hash | date | tag | message" + "`r`n" +
+            $(if ($s.HistoryText) { $s.HistoryText } else { "(No commits found)" })
         $txtStatusPreview.Text = "=== Modified / Untracked Files ($($s.ChangedCount)) ===`r`n" + $s.StatusText
-        $txtNotesPreview.Text = "=== Commits Since $($s.LatestTag) ===`r`n" + ($(if ($s.CommitNotes) { $s.CommitNotes } else { "(No new commits since last tag)" }))
-
+        $txtNotesPreview.Text = "=== Commits Since $($s.LatestTag) ===`r`n" + $(if ($s.CommitNotes) { $s.CommitNotes } else { "(No new commits since last tag)" })
+        & $refreshTargetLists
         $prevRemote = $cmbRemote.SelectedItem
         $cmbRemote.Items.Clear()
         foreach ($r in $s.Remotes) { [void]$cmbRemote.Items.Add($r) }
@@ -986,6 +1430,47 @@ function Show-ReleaseGui {
         } elseif ($cmbRemote.Items.Count -gt 0) {
             $cmbRemote.SelectedIndex = 0
         }
+        & $updatePreviewLabels
+    }
+
+    $syncAndRefresh = {
+        try {
+            [void](Sync-GitRemoteState -Logger $appendGuiLog)
+        } catch {
+            & $appendGuiLog "⚠ Fetch skipped: $($_.Exception.Message)" "Yellow"
+        }
+        & $refreshRepoInfo
+    }
+
+    $applyRetagPreset = {
+        $rbCustom.Checked = $true
+        $chkCommit.Checked = $false
+        $chkTag.Checked = $true
+        $chkPush.Checked = $true
+        & $updatePreviewLabels
+    }
+
+    $adjustCustomVersion = {
+        param([int]$Delta)
+        $base = $txtCustomVer.Text.Trim()
+        if (-not $base) { $base = Get-CurrentProjectVersion }
+        $base = ($base -replace '^v', '')
+        if ($base -notmatch '^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') {
+            $cur = Get-CurrentProjectVersion
+            if ($cur -notmatch '^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$') { return }
+            $curMaj = [int]$Matches[1]; $curMin = [int]$Matches[2]; $curPat = [int]$Matches[3]
+            $suffix = ""
+            if ($Matches[4]) { $suffix += $Matches[4] }
+            if ($Matches[5]) { $suffix += $Matches[5] }
+            $txtCustomVer.Text = "$curMaj.$curMin.$([Math]::Max(0, $curPat + $Delta))$suffix"
+        } else {
+            $maj = [int]$Matches[1]; $min = [int]$Matches[2]; $pat = [int]$Matches[3]
+            $suffix = ""
+            if ($Matches[4]) { $suffix += $Matches[4] }
+            if ($Matches[5]) { $suffix += $Matches[5] }
+            $txtCustomVer.Text = "$maj.$min.$([Math]::Max(0, $pat + $Delta))$suffix"
+        }
+        $rbCustom.Checked = $true
         & $updatePreviewLabels
     }
 
@@ -999,9 +1484,35 @@ function Show-ReleaseGui {
         & $updatePreviewLabels
     })
 
+    $cmbTargetCommit.Add_SelectedIndexChanged({
+        if ($script:suppressCommitAutoSet) { return }
+        if ($cmbTargetCommit.SelectedIndex -gt 0) {
+            & $applyRetagPreset
+            $picked = if ($cmbTargetCommit.SelectedIndex -lt $script:targetHashList.Count) { $script:targetHashList[$cmbTargetCommit.SelectedIndex] } else { "?" }
+            & $appendGuiLog "🎯 Target commit selected: $picked — Custom SemVer preset, Stage & Commit off, Tag + Push on." "Cyan"
+        }
+    })
+
+    $cmbTargetCommit.Add_TextChanged({
+        if ($script:suppressCommitAutoSet) { return }
+        $typed = $cmbTargetCommit.Text.Trim()
+        if (-not $typed -or $typed -like "(HEAD*") { return }
+        $chkCommit.Checked = $false
+        $rbCustom.Checked = $true
+    })
+
+    $btnQuickRetag.Add_Click({
+        & $applyRetagPreset
+        $cmbTargetCommit.DroppedDown = $true
+        & $appendGuiLog "📌 Quick setup: pick the commit below, confirm the SemVer, then Execute Release (no HEAD changes, tag only)." "Cyan"
+    })
+
+    $btnVerMinus.Add_Click({ & $adjustCustomVersion -1 })
+    $btnVerPlus.Add_Click({ & $adjustCustomVersion 1 })
+
     $btnRefresh.Add_Click({
-        & $refreshRepoInfo
-        & $appendGuiLog "Refreshed Git repository status and version info." "Cyan"
+        & $syncAndRefresh
+        & $appendGuiLog "Fetched all remotes (prune + prune-tags) and refreshed git/version info." "Cyan"
     })
 
     $btnVersionOnly.Add_Click({
@@ -1022,17 +1533,82 @@ function Show-ReleaseGui {
         }
     })
 
+    $getSelectedRemote = {
+        if ($cmbRemote.SelectedItem) { return [string]$cmbRemote.SelectedItem }
+        return "origin"
+    }
+
     $btnDeleteTag.Add_Click({
-        $s = $script:currentGitState
-        $defaultTag = if ($s -and $s.Tags.Count -gt 0) { $s.Tags[0] } else { "v" + (Get-CurrentProjectVersion) }
-        $inputTag = [Microsoft.VisualBasic.Interaction]::InputBox("Enter the Git tag name to delete (locally and on remote):", "Delete Git Tag", $defaultTag)
-        if ($inputTag -and $inputTag.Trim()) {
-            try {
-                Remove-ProjectGitTag -TagToRemove $inputTag -RemoteName $cmbRemote.SelectedItem -RemoveFromRemote $true -IsDryRun $chkDryRun.Checked -Logger $appendGuiLog
-                & $refreshRepoInfo
-            } catch {
-                & $appendGuiLog "✖ Error deleting tag: $($_.Exception.Message)" "Red"
-            }
+        $tag = $cmbExistingTags.SelectedItem
+        if (-not $tag) {
+            & $appendGuiLog "⚠ No tag selected — click '🔄 Fetch & Refresh' first." "Yellow"
+            return
+        }
+        $tagText = [string]$tag
+        $remoteName = & $getSelectedRemote
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Delete tag '$tagText' locally, on remote '$remoteName', and its GitHub Release?",
+            "Confirm Tag Deletion", "YesNo", "Warning")
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        try {
+            Remove-ProjectGitTag `
+                -TagToRemove $tagText `
+                -RemoteName $remoteName `
+                -RemoveFromRemote $true `
+                -DeleteWebRelease $true `
+                -IsDryRun $chkDryRun.Checked `
+                -Logger $appendGuiLog
+            & $refreshRepoInfo
+        } catch {
+            & $appendGuiLog "✖ Error deleting tag: $($_.Exception.Message)" "Red"
+            [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Delete Tag Failed", "OK", "Error") | Out-Null
+        }
+    })
+
+    $btnRetagHere.Add_Click({
+        $tag = $cmbExistingTags.SelectedItem
+        if (-not $tag) {
+            & $appendGuiLog "⚠ No tag selected — click '🔄 Fetch & Refresh' first." "Yellow"
+            return
+        }
+        $tagText = [string]$tag
+        $remoteName = & $getSelectedRemote
+        $targetHash = & $getTargetCommitForRun
+        $targetLabel = if ($targetHash -eq "HEAD") { "HEAD (latest commit)" } else { $targetHash }
+        $answer = [System.Windows.Forms.MessageBox]::Show(
+            "Delete '$tagText' (local, remote, GitHub Release) and re-create it at '$targetLabel', then push refs/tags/$tagText to trigger a fresh build?",
+            "Confirm Re-tag", "YesNo", "Warning")
+        if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        try {
+            $versionFromTag = ($tagText -replace '^v', '')
+            [void](Remove-ProjectGitTag `
+                -TagToRemove $tagText `
+                -RemoteName $remoteName `
+                -RemoveFromRemote $true `
+                -DeleteWebRelease $true `
+                -IsDryRun $chkDryRun.Checked `
+                -Logger $appendGuiLog)
+            [void](Invoke-GitReleaseWorkflow `
+                -VersionMode "custom" `
+                -CustomVersion $versionFromTag `
+                -PreReleaseId $cmbPreId.SelectedItem `
+                -RemoteName $remoteName `
+                -DoCommit $false `
+                -DoTag $true `
+                -DoPush $true `
+                -ForceTagOverwrite $true `
+                -DoPullRebase $false `
+                -DoUpdateChangelog $false `
+                -OnlyUpdateVersion $false `
+                -DoBuildFirst $false `
+                -IsDryRun $chkDryRun.Checked `
+                -TargetCommitHash $targetHash `
+                -DoFetchFirst $false `
+                -Logger $appendGuiLog)
+            & $refreshRepoInfo
+        } catch {
+            & $appendGuiLog "✖ Re-tag failed: $($_.Exception.Message)" "Red"
+            [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Re-tag Failed", "OK", "Error") | Out-Null
         }
     })
 
@@ -1043,12 +1619,13 @@ function Show-ReleaseGui {
             $btnDryRunExec.Enabled = $false
             $rtbLog.Clear()
             $mode = & $getSelectedBumpMode
+            $targetHash = & $getTargetCommitForRun
             [void](Invoke-GitReleaseWorkflow `
                 -VersionMode $mode `
                 -CustomVersion $txtCustomVer.Text `
                 -PreReleaseId $cmbPreId.SelectedItem `
                 -CommitMessage $cmbPresetMsg.Text `
-                -RemoteName $cmbRemote.SelectedItem `
+                -RemoteName (& $getSelectedRemote) `
                 -DoCommit $chkCommit.Checked `
                 -DoTag $chkTag.Checked `
                 -DoPush $chkPush.Checked `
@@ -1058,6 +1635,8 @@ function Show-ReleaseGui {
                 -DoUpdateChangelog $chkChangelog.Checked `
                 -DoBuildFirst $chkBuildFirst.Checked `
                 -IsDryRun ($ForceDryRun -or $chkDryRun.Checked) `
+                -TargetCommitHash $targetHash `
+                -DoFetchFirst $false `
                 -Logger $appendGuiLog)
             & $refreshRepoInfo
         } catch {
@@ -1072,10 +1651,9 @@ function Show-ReleaseGui {
     $btnDryRunExec.Add_Click({ & $runWorkflowFromGui $true })
     $btnReleaseExec.Add_Click({ & $runWorkflowFromGui $false })
 
-    # Initial load
-    Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction SilentlyContinue
-    & $refreshRepoInfo
-    & $appendGuiLog "Ready. Select a version bump mode and options above, then click Execute Release or Update Version Only." "Cyan"
+    # Initial load: sync remotes first, then paint the repository state
+    & $syncAndRefresh
+    & $appendGuiLog "Ready. Fetch & Refresh keeps tags in sync; use '📌 補標舊 Commit 快速設定' to re-tag an old commit." "Cyan"
 
     [void]$form.ShowDialog()
 }
@@ -1088,6 +1666,7 @@ function Show-ReleaseTui {
     $customVer = ""
     $preIdVal = if ($PreId) { $PreId } else { "beta" }
     $commitMsg = $Message
+    $tuiTargetHash = ""
     $optCommit = -not $NoCommit
     $optTag = -not $NoTag
     $optPush = -not $NoPush
@@ -1101,18 +1680,22 @@ function Show-ReleaseTui {
     while ($true) {
         $summary = Get-GitStatusSummary
         $targetVer = Get-CalculatedVersion -CurrentVersion $summary.CurrentVersion -Mode $bumpMode -CustomVersion $customVer -PreReleaseId $preIdVal
+        $targetCommitLabel = if ($tuiTargetHash) { $tuiTargetHash } else { "HEAD (latest commit)" }
 
         Write-Host "`n============================================================" -ForegroundColor Magenta
         Write-Host "  🎬 AniFlix Interactive Release & Version Manager (TUI)" -ForegroundColor Cyan
         Write-Host "============================================================" -ForegroundColor Magenta
         Write-Host "  Branch:         $($summary.Branch) (Remote: $Remote)" -ForegroundColor White
         Write-Host "  Latest Tag:     $($summary.LatestTag) | Dirty Files: $($summary.ChangedCount)" -ForegroundColor Gray
+        Write-Host "  Target Commit:  $targetCommitLabel" -ForegroundColor Gray
         Write-Host "  Version Change: " -NoNewline
         Write-Host "v$($summary.CurrentVersion)  ➔  v$targetVer ($bumpMode)" -ForegroundColor Green
         Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [1] Bump Mode:  Patch (+0.0.1)     [2] Minor (+0.1.0)     [3] Major (+1.0.0)"
         Write-Host "  [4] Pre-release (-$preIdVal.N)         [5] Keep Current       [6] Enter Custom SemVer"
         Write-Host "  [V] ⚡ Update Version Files Only (package.json / lock / changelog)" -ForegroundColor Cyan
+        Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
+        Write-Host "  [E] 🔄 Fetch & Prune   [H] 🎯 Pick target commit (last 15)   [X] 🏷️ Manage existing tags" -ForegroundColor Cyan
         Write-Host "------------------------------------------------------------" -ForegroundColor DarkGray
         Write-Host "  [C] Commit Changes: $(if ($optCommit) {'[ON] '} else {'[OFF]'})   [T] Create Git Tag:  $(if ($optTag) {'[ON] '} else {'[OFF]'})"
         Write-Host "  [P] Push to Remote: $(if ($optPush) {'[ON] '} else {'[OFF]'})   [L] Update CHANGELOG: $(if ($optChangelog) {'[ON] '} else {'[OFF]'})"
@@ -1142,6 +1725,91 @@ function Show-ReleaseTui {
                 [void](Update-ProjectVersion -VersionOrBump $bumpMode -CustomVersion $customVer -PreReleaseId $preIdVal -UpdateChangelog:$optChangelog -DryRun:$optDryRun)
                 Read-Host "`nPress Enter to continue..."
             }
+            "E" {
+                [void](Sync-GitRemoteState)
+                Read-Host "`nPress Enter to continue..."
+            }
+            "H" {
+                $recent = @($summary.RecentCommits | Select-Object -First 15)
+                if ($recent.Count -eq 0) {
+                    Write-Host "No commits found in this repository." -ForegroundColor Yellow
+                } else {
+                    Write-Host "`n  Recent commits (newest first):" -ForegroundColor Cyan
+                    $num = 0
+                    foreach ($c in $recent) {
+                        $num++
+                        $tagText = if ($c.Tag) { "[$($c.Tag)]" } else { "[⚠️ NO TAG]" }
+                        Write-Host ("  [{0,2}] {1}  {2}  {3}  {4}" -f $num, $c.Hash, $c.Date, $tagText, $c.Subject)
+                    }
+                    $pick = (Read-Host "`nSelect commit number to tag (Enter to cancel)").Trim()
+                    $pickInt = 0
+                    if ($pick -and [int]::TryParse($pick, [ref]$pickInt) -and $pickInt -ge 1 -and $pickInt -le $recent.Count) {
+                        $chosen = $recent[$pickInt - 1]
+                        $tuiTargetHash = [string]$chosen.Hash
+                        $optCommit = $false
+                        $optTag = $true
+                        $optPush = $true
+                        $defaultVer = if ($chosen.Tag) { [string]$chosen.Tag -replace '^v', '' } else { $summary.CurrentVersion }
+                        $enteredVer = (Read-Host "Enter SemVer for this tag [default: $defaultVer]").Trim()
+                        $bumpMode = "custom"
+                        $customVer = if ($enteredVer) { $enteredVer } else { $defaultVer }
+                        Write-Host "✔ Target commit set to $tuiTargetHash — Stage & Commit OFF, Tag & Push ON." -ForegroundColor Green
+                    } elseif ($pick) {
+                        Write-Host "Invalid selection." -ForegroundColor Yellow
+                    }
+                }
+                Read-Host "`nPress Enter to continue..."
+            }
+            "X" {
+                $tagList = @($summary.Tags | Select-Object -First 15)
+                if ($tagList.Count -eq 0) {
+                    Write-Host "No tags found in this repository." -ForegroundColor Yellow
+                } else {
+                    Write-Host "`n  Existing tags (newest first):" -ForegroundColor Cyan
+                    $num = 0
+                    foreach ($t in $tagList) {
+                        $num++
+                        $commitRes = Invoke-GitCommand -GitArgs @("rev-list", "-n", "1", [string]$t) -IgnoreError
+                        $commitText = [string]$commitRes.Output
+                        $commitShort = if ($commitText.Length -gt 7) { $commitText.Substring(0, 7) } else { $commitText }
+                        Write-Host ("  [{0,2}] {1}  ->  {2}" -f $num, $t, $commitShort)
+                    }
+                    $pick = (Read-Host "`nSelect tag number (Enter to cancel)").Trim()
+                    $pickInt = 0
+                    if ($pick -and [int]::TryParse($pick, [ref]$pickInt) -and $pickInt -ge 1 -and $pickInt -le $tagList.Count) {
+                        $chosenTag = [string]$tagList[$pickInt - 1]
+                        $actionLabel = if ($tuiTargetHash) { $tuiTargetHash } else { "HEAD" }
+                        $action = (Read-Host "`n[1] Delete tag (local + remote + web release)   [2] Re-tag here at $actionLabel   (Enter to cancel)").Trim()
+                        if ($action -eq "1") {
+                            [void](Remove-ProjectGitTag -TagToRemove $chosenTag -RemoteName $Remote -RemoveFromRemote $true -DeleteWebRelease $true -IsDryRun $optDryRun)
+                        } elseif ($action -eq "2") {
+                            $confirm = (Read-Host "Delete '$chosenTag' and re-create it at $actionLabel, then push refs/tags/$chosenTag to rebuild artifacts? (y/N)").Trim()
+                            if ($confirm -match '^(y|yes)$') {
+                                [void](Remove-ProjectGitTag -TagToRemove $chosenTag -RemoteName $Remote -RemoveFromRemote $true -DeleteWebRelease $true -IsDryRun $optDryRun)
+                                [void](Invoke-GitReleaseWorkflow `
+                                    -VersionMode "custom" `
+                                    -CustomVersion ($chosenTag -replace '^v', '') `
+                                    -PreReleaseId $preIdVal `
+                                    -RemoteName $Remote `
+                                    -DoCommit $false `
+                                    -DoTag $true `
+                                    -DoPush $true `
+                                    -ForceTagOverwrite $true `
+                                    -DoUpdateChangelog $false `
+                                    -DoBuildFirst $false `
+                                    -IsDryRun $optDryRun `
+                                    -TargetCommitHash $tuiTargetHash `
+                                    -DoFetchFirst $false)
+                            } else {
+                                Write-Host "Re-tag cancelled." -ForegroundColor Yellow
+                            }
+                        }
+                    } elseif ($pick) {
+                        Write-Host "Invalid selection." -ForegroundColor Yellow
+                    }
+                }
+                Read-Host "`nPress Enter to continue..."
+            }
             "C" { $optCommit = -not $optCommit }
             "T" { $optTag = -not $optTag }
             "P" { $optPush = -not $optPush }
@@ -1167,7 +1835,9 @@ function Show-ReleaseTui {
                     -DoPullRebase $optPullRebase `
                     -DoUpdateChangelog $optChangelog `
                     -DoBuildFirst $optBuild `
-                    -IsDryRun $optDryRun)
+                    -IsDryRun $optDryRun `
+                    -TargetCommitHash $tuiTargetHash `
+                    -DoFetchFirst $false)
                 break
             }
             "Q" { return }
@@ -1199,23 +1869,36 @@ GIT & RELEASE FLAGS:
   -Message, -m <msg>   Custom commit message (supports {version} and {tag} placeholders)
   -Remote, -r <name>   Git remote name (default: origin)
   -Branch <name>       Git branch to push (default: current branch)
+  -TargetCommit <hash> Tag a specific existing commit (no version-file change, no branch push)
+  -FetchFirst          Run 'git fetch --all --tags --prune --prune-tags' before the workflow
   -UpdateChangelog     Prepend new version section & commit notes to CHANGELOG.md
-  -ForceTag            Overwrite existing tag (-f) if it already exists
+  -ForceTag            Overwrite existing tag: delete the remote tag, then push refs/tags fresh
   -ForcePush           Push branch with --force-with-lease and tag with --force
   -PullRebase          Run 'git pull --rebase' before pushing
   -BuildFirst          Run 'vite build' verification before committing
-  -NoCommit            Skip git add/commit
+  -NoCommit            Skip git add/commit (implied for -TargetCommit on an old commit)
   -NoTag               Skip creating git tag
   -NoPush              Skip pushing to remote
-  -DeleteTag <tag>     Delete the specified tag locally and on remote
+  -DeleteTag <tag>     Delete the specified tag locally, on remote, and its GitHub Release
   -DryRun, -d          Preview all commands without modifying files or git refs
+
+TUI KEYS:
+  [E] Fetch all remotes (prune + prune-tags)     [H] Pick a target commit by number (last 15)
+  [X] Manage an existing tag by number (delete / re-tag here)
+
+EXAMPLES:
+  .\scripts\git-push-tag.ps1 patch
+  .\scripts\git-push-tag.ps1 2.8.0 -VersionOnly
+  .\scripts\git-push-tag.ps1 2.7.5 -TargetCommit 9fceb02 -NoCommit -FetchFirst
+  .\scripts\git-push-tag.ps1 2.7.5 -TargetCommit 9fceb02 -NoCommit -ForceTag
+  .\scripts\git-push-tag.ps1 -DeleteTag v2.7.5
 
 "@ -ForegroundColor Cyan
     exit 0
 }
 
 if ($DeleteTag) {
-    Remove-ProjectGitTag -TagToRemove $DeleteTag -RemoteName $Remote -RemoveFromRemote (-not $NoPush) -IsDryRun $DryRun
+    [void](Remove-ProjectGitTag -TagToRemove $DeleteTag -RemoteName $Remote -RemoveFromRemote (-not $NoPush) -DeleteWebRelease $true -IsDryRun $DryRun)
     exit 0
 }
 
@@ -1226,7 +1909,7 @@ if ($Tui) {
 }
 
 # Launch Desktop GUI if -Gui is passed OR if invoked with zero CLI action parameters (and not -NoGui)
-$hasCliActionArgs = [bool]($Version -or $BumpType -or $Message -or $VersionOnly -or $DryRun -or $NoCommit -or $NoTag -or $NoPush -or $ForceTag -or $ForcePush -or $UpdateChangelog -or $BuildFirst -or $PullRebase)
+$hasCliActionArgs = [bool]($Version -or $BumpType -or $Message -or $VersionOnly -or $DryRun -or $NoCommit -or $NoTag -or $NoPush -or $ForceTag -or $ForcePush -or $UpdateChangelog -or $BuildFirst -or $PullRebase -or $TargetCommit -or ($FetchFirst -and ($Version -or $BumpType -or $TargetCommit -or $VersionOnly -or $DeleteTag)))
 
 if ($Gui -or (-not $hasCliActionArgs -and -not $NoGui)) {
     try {
@@ -1268,4 +1951,6 @@ $effectiveMode = if ($BumpType) {
     -DoUpdateChangelog $UpdateChangelog `
     -OnlyUpdateVersion $VersionOnly `
     -DoBuildFirst $BuildFirst `
-    -IsDryRun $DryRun)
+    -IsDryRun $DryRun `
+    -TargetCommitHash $TargetCommit `
+    -DoFetchFirst ([bool]$FetchFirst))

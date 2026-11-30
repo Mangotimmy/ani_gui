@@ -153,9 +153,13 @@ global.__selectFolder = async (defaultPath) => {
 
 function resolveServerEntry() {
   const direct = path.join(__dirname, '..', '..', 'server', 'index.js');
-  // server/ is asar-unpacked in packaged builds; prefer the real file when it exists.
+  // Prefer the copy INSIDE app.asar. The server is ESM and keeps its dependencies in
+  // app.asar/node_modules; running it from app.asar.unpacked makes Node treat .js as CJS
+  // (no package.json in scope) and cannot resolve express/opencc-js.
+  const asarDirect = __dirname.replace(/([\\/])app\.asar\.unpacked([\\/])/, '$1app.asar$2');
+  const asarPath = path.join(asarDirect, '..', '..', 'server', 'index.js');
   const unpacked = direct.replace(/([\\/])app\.asar([\\/])/, '$1app.asar.unpacked$2');
-  for (const candidate of [unpacked, direct]) {
+  for (const candidate of [asarPath, direct, unpacked]) {
     try {
       if (fs.existsSync(candidate)) return candidate;
     } catch {

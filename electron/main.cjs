@@ -41,7 +41,11 @@ const os = require('os');
 
 const APP_ID = 'com.aniflix.desktop';
 const PORT = 3001;
+// The embedded backend is private to this app. Binding loopback (not 0.0.0.0) keeps it off
+// the LAN and makes "self-running" explicit; 127.0.0.1 also avoids localhost/IPv6 ambiguity.
+const BACKEND_HOST = '127.0.0.1';
 const BACKEND_START_TIMEOUT_MS = 15000;
+const BACKEND_LOG_MAX_BYTES = 1024 * 1024;
 const RESPAWN_WINDOW_MS = 60000;
 const RESPAWN_MAX_ATTEMPTS = 5;
 const DISK_CACHE_SIZE_BYTES = 524288000; // 500 MB HTTP/disk cache for artwork + segments
@@ -128,6 +132,33 @@ if (!process.env.ANIFLIX_DATA_DIR) {
 
 function getSettingsPath() {
   return path.join(getUserDataDir(), 'settings.json');
+}
+
+function getBackendLogPath() {
+  return path.join(getUserDataDir(), 'backend.log');
+}
+
+/** Persist worker output so a packaged startup failure is diagnosable without a console. */
+function appendBackendLog(channel, text) {
+  const logPath = getBackendLogPath();
+  try {
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    try {
+      const stat = fs.statSync(logPath);
+      if (stat.size > BACKEND_LOG_MAX_BYTES) {
+        const rotated = `${logPath}.old`;
+        try { fs.rmSync(rotated, { force: true }); } catch {}
+        fs.renameSync(logPath, rotated);
+      }
+    } catch {
+      // log file does not exist yet
+    }
+    const line = String(text || '').replace(/\s+$/, '');
+    if (!line) return;
+    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${channel}] ${line}\n`, 'utf8');
+  } catch {
+    // diagnostics must never break startup
+  }
 }
 
 function readSettingsFile() {
@@ -302,6 +333,49 @@ let pendingWindowShow = false;
 let nextWorkerRpcId = 1;
 const pendingWorkerRpc = new Map();
 
+// Owned-worker readiness. Waiting for the worker's `ready` IPC (not just any HTTP listener
+// on port 3001) prevents a packaged app from silently attaching to an unrelated server.
+let ownedBackendReady = null;
+let backendReusedExternal = false;
+let backendErrorPageShown = false;
+
+function resetOwnedBackendReady() {
+  let resolveReady;
+  let rejectReady;
+  const promise = new Promise((resolve, reject) => {
+    resolveReady = resolve;
+    rejectReady = reject;
+  });
+  // A late rejection after startBackend stopped waiting must not surface as unhandled.
+  promise.catch(() => {});
+  ownedBackendReady = { promise, resolve: resolveReady, reject: rejectReady, settled: false };
+  return ownedBackendReady;
+}
+
+function resolveOwnedBackendReady(info = {}) {
+  if (!ownedBackendReady || ownedBackendReady.settled) return;
+  ownedBackendReady.settled = true;
+  ownedBackendReady.resolve(info);
+}
+
+function rejectOwnedBackendReady(error) {
+  if (!ownedBackendReady || ownedBackendReady.settled) return;
+  ownedBackendReady.settled = true;
+  ownedBackendReady.reject(error instanceof Error ? error : new Error(String(error)));
+}
+
+function waitForOwnedBackend(timeoutMs) {
+  if (!ownedBackendReady) resetOwnedBackendReady();
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([ownedBackendReady.promise, timeout])
+    .catch(() => null)
+    .finally(() => { if (timer) clearTimeout(timer); });
+}
+
 // execArgv: never forward a debugger port to the backend utility process.
 const WORKER_EXEC_ARGV = process.execArgv.filter(
   arg => !/^--(inspect|inspect-brk|remote-debugging-port)/.test(arg)
@@ -348,18 +422,18 @@ function resolveTrayIcon() {
 }
 
 function getTargetUrl() {
-  return process.env.ANIFLIX_SERVER_URL || `http://localhost:${PORT}`;
+  return process.env.ANIFLIX_SERVER_URL || `http://${BACKEND_HOST}:${PORT}`;
 }
 
 // Check if the local backend is answering HTTP requests.
 function checkServerRunning(port) {
   return new Promise((resolve) => {
-    const req = http.get(`http://localhost:${port}/api/settings`, (res) => {
+    const req = http.get({ hostname: BACKEND_HOST, port, path: '/api/settings', timeout: 800 }, (res) => {
       res.resume();
       resolve(res.statusCode === 200);
     });
     req.on('error', () => resolve(false));
-    req.setTimeout(800, () => {
+    req.on('timeout', () => {
       req.destroy();
       resolve(false);
     });
@@ -452,6 +526,7 @@ function buildWorkerEnv() {
   env.ANIFLIX_USER_DATA = userDataDir;
   env.ANIFLIX_DATA_DIR = userDataDir;
   env.PORT = String(PORT);
+  env.ANIFLIX_BIND_HOST = BACKEND_HOST;
   env.UV_THREADPOOL_SIZE = String(resolveThreadPoolSize());
 
   const imageCacheBytes = Math.round(Number(appSettings.posterCacheLimitMB || 500) * 1024 * 1024);
@@ -497,9 +572,11 @@ function setBackendStatus(state, message = '', extra = {}) {
   } else {
     console.log(`[backend] ${state}${message ? `: ${message}` : ''}`);
   }
+  appendBackendLog('status', `${state}${message ? `: ${message}` : ''}`);
   sendToRenderer('backend:status', backendStatus);
 
   if (state === 'ready') {
+    backendErrorPageShown = false;
     if (pendingWindowShow) {
       pendingWindowShow = false;
       revealMainWindow();
@@ -581,12 +658,14 @@ function handleWorkerMessage(child, message) {
 
   switch (message.type) {
     case 'ready':
+      resolveOwnedBackendReady({ pid: message.pid || child.pid || null, port: message.port || PORT });
       setBackendStatus('ready', 'Backend worker is ready', {
         pid: message.pid || child.pid || backendStatus.pid,
         attempt: 0
       });
       break;
     case 'fatal':
+      appendBackendLog('fatal', String(message.error || 'Backend worker crashed'));
       setBackendStatus('error', String(message.error || 'Backend worker crashed'));
       break;
     case 'log':
@@ -610,10 +689,10 @@ function scheduleRespawn(reason) {
   respawnTimes = respawnTimes.filter(timestamp => now - timestamp < RESPAWN_WINDOW_MS);
 
   if (respawnTimes.length >= RESPAWN_MAX_ATTEMPTS) {
-    setBackendStatus(
-      'error',
-      `Backend exited repeatedly (${reason}); giving up after ${RESPAWN_MAX_ATTEMPTS} restarts in ${RESPAWN_WINDOW_MS / 1000}s.`
-    );
+    const message = `Backend exited repeatedly (${reason}); giving up after ${RESPAWN_MAX_ATTEMPTS} restarts in ${RESPAWN_WINDOW_MS / 1000}s.`;
+    setBackendStatus('error', message);
+    rejectOwnedBackendReady(new Error(message));
+    showBackendErrorPage(message);
     return;
   }
 
@@ -655,10 +734,14 @@ function spawnBackendWorker() {
 
   const workerPath = resolveWorkerPath();
   if (!fs.existsSync(workerPath)) {
-    setBackendStatus('error', `Backend worker not found at ${workerPath}`);
+    const message = `Backend worker not found at ${workerPath}`;
+    setBackendStatus('error', message);
+    rejectOwnedBackendReady(new Error(message));
+    showBackendErrorPage(message);
     return null;
   }
 
+  backendReusedExternal = false;
   setBackendStatus('starting', 'Starting backend worker...');
 
   let child;
@@ -680,10 +763,16 @@ function spawnBackendWorker() {
   setBackendStatus('starting', 'Backend worker spawned.', { pid: child.pid || null });
 
   if (child.stdout) {
-    child.stdout.on('data', (chunk) => process.stdout.write(`[backend] ${chunk}`));
+    child.stdout.on('data', (chunk) => {
+      process.stdout.write(`[backend] ${chunk}`);
+      appendBackendLog('stdout', chunk);
+    });
   }
   if (child.stderr) {
-    child.stderr.on('data', (chunk) => process.stderr.write(`[backend] ${chunk}`));
+    child.stderr.on('data', (chunk) => {
+      process.stderr.write(`[backend] ${chunk}`);
+      appendBackendLog('stderr', chunk);
+    });
   }
 
   child.on('message', (message) => handleWorkerMessage(child, message));
@@ -733,23 +822,43 @@ async function startBackend() {
       return true;
     }
 
-    if (await checkServerRunning(PORT)) {
-      setBackendStatus('ready', `Reusing backend already listening on port ${PORT}.`);
+    // Packaged builds must be genuinely self-running: never attach to whatever happens to
+    // listen on 3001. Development keeps the reuse shortcut so `npm run dev:server` plus
+    // `desktop:start` still works, unless explicitly forced to own the backend.
+    const allowExternalReuse = !app.isPackaged && process.env.ANIFLIX_FORCE_OWN_BACKEND !== '1';
+    if (allowExternalReuse && await checkServerRunning(PORT)) {
+      backendReusedExternal = true;
+      setBackendStatus('ready', `Reusing external dev backend already listening on ${BACKEND_HOST}:${PORT}.`);
       return true;
     }
 
-    spawnBackendWorker();
+    resetOwnedBackendReady();
+    const child = spawnBackendWorker();
+    if (!child) {
+      // spawnBackendWorker already reported the specific missing-file/fork error.
+      if (!isQuitting) showBackendErrorPage(backendStatus.message);
+      return false;
+    }
 
-    const ready = await waitForPort(PORT, BACKEND_START_TIMEOUT_MS);
-    if (ready) {
-      setBackendStatus('ready', `Backend answered on port ${PORT}.`, { pid: backendProcess ? backendProcess.pid : null });
-      // Best-effort health probe: a wedged worker still serving HTTP is surfaced in logs.
-      callWorker('ping', {}, 2000).catch(() => {});
-      return true;
+    // Wait for THIS worker's ready IPC, not merely an HTTP listener on the port.
+    const workerReady = await waitForOwnedBackend(BACKEND_START_TIMEOUT_MS);
+    if (workerReady) {
+      const httpReady = await waitForPort(PORT, 5000);
+      if (httpReady) {
+        setBackendStatus('ready', `Embedded backend ready on ${BACKEND_HOST}:${PORT}.`, {
+          pid: backendProcess ? backendProcess.pid : null
+        });
+        // Best-effort health probe: a wedged worker still serving HTTP is surfaced in logs.
+        callWorker('ping', {}, 2000).catch(() => {});
+        return true;
+      }
     }
 
     if (!isQuitting) {
-      setBackendStatus('error', `Backend did not answer on port ${PORT} within ${BACKEND_START_TIMEOUT_MS / 1000}s.`);
+      const message = `Embedded backend did not answer on ${BACKEND_HOST}:${PORT} within ${BACKEND_START_TIMEOUT_MS / 1000}s.`;
+      setBackendStatus('error', message);
+      rejectOwnedBackendReady(new Error(message));
+      showBackendErrorPage(message);
     }
     return false;
   })();
@@ -812,6 +921,24 @@ function revealMainWindow() {
   sendToRenderer('desktop:window-shown');
 }
 
+function showBackendErrorPage(message = '') {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (backendErrorPageShown) return false;
+  backendErrorPageShown = true;
+  const errorPage = path.join(__dirname, 'backend-error.html');
+  const reason = String(message || backendStatus.message || 'Backend startup failed.');
+  console.error(`[backend] Showing startup error page: ${reason}`);
+  mainWindow.loadFile(errorPage, {
+    query: {
+      reason,
+      log: getBackendLogPath()
+    }
+  }).catch((err) => {
+    console.error('Could not load backend error page:', err.message);
+  });
+  return true;
+}
+
 function applyUiScale(win) {
   const scale = Number(legacySettings.uiScale);
   if (!Number.isFinite(scale) || scale <= 0) return;
@@ -839,6 +966,7 @@ function attachLoadRetry(win, targetUrl, maxAttempts = 120) {
 
     if (attempts >= maxAttempts) {
       console.error(`[window] Giving up loading ${targetUrl} after ${attempts} attempts: ${errorDescription}`);
+      showBackendErrorPage(`Could not load ${targetUrl}: ${errorDescription || `error ${errorCode}`}`);
       return;
     }
     attempts += 1;
@@ -1211,7 +1339,9 @@ ipcMain.handle('desktop:get-auto-launch', () => ({
 
 function getRuntimeInfo() {
   const usingRemote = Boolean(process.env.ANIFLIX_SERVER_URL);
-  const backendMode = usingRemote ? 'remote' : (backendOwned ? 'local' : 'external');
+  const backendMode = usingRemote
+    ? 'remote'
+    : (backendOwned ? 'local' : (backendReusedExternal ? 'external' : 'starting'));
   return {
     isDesktop: true,
     backendMode,
@@ -1320,10 +1450,14 @@ function createWindow(options = {}) {
     }
     if (backendStatus.state === 'ready') {
       revealMainWindow();
+    } else if (backendStatus.state === 'error') {
+      // Do not leave the user with Chromium's blank network error page.
+      showBackendErrorPage(backendStatus.message);
+      revealMainWindow();
     } else {
-      // fastStartupPreload: the worker may still be binding port 3001. Hold the window back
-      // instead of flashing Chromium's network error page, and reveal it when the backend
-      // reports ready (with a safety timeout below).
+      // fastStartupPreload: the worker may still be binding the loopback port. Hold the
+      // window back instead of flashing Chromium's network error page, and reveal it when
+      // the backend reports ready (with a safety timeout below).
       pendingWindowShow = true;
     }
   });
@@ -1372,7 +1506,7 @@ function createWindow(options = {}) {
   // Open external links (like github) in default browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http:') || url.startsWith('https:')) {
-      if (!url.includes('localhost:')) {
+      if (!url.includes('localhost:') && !url.includes('127.0.0.1:')) {
         shell.openExternal(url);
         return { action: 'deny' };
       }

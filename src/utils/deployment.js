@@ -39,6 +39,9 @@ export function resolveRuntimeMode({ desktopShell = false, desktopRuntime = null
       return RUNTIME_MODES.DESKTOP_REMOTE;
     }
     if (desktopRuntime.backendMode === 'local') return RUNTIME_MODES.DESKTOP_LOCAL;
+    // The owned utilityProcess has been forked but has not reported ready yet. Do not let a
+    // failed /api/system/info probe classify this as a remote desktop.
+    if (desktopRuntime.backendMode === 'starting') return RUNTIME_MODES.DETECTING;
   }
 
   if (serverInfo?.loaded) {

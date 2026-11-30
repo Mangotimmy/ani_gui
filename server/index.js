@@ -1731,9 +1731,11 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Start standard Express HTTP server
+// Start standard Express HTTP server. Electron sets ANIFLIX_BIND_HOST=127.0.0.1 so the
+// embedded backend is loopback-only; web/Docker keep the historical 0.0.0.0 behaviour.
+const BIND_HOST = process.env.ANIFLIX_BIND_HOST || '0.0.0.0';
 const httpServer = http.createServer(app);
-httpServer.listen(PORT, () => {
-  console.log(`🎬 AniFlix server running on http://localhost:${PORT}`);
+httpServer.listen(PORT, BIND_HOST, () => {
+  console.log(`🎬 AniFlix server running on http://${BIND_HOST}:${PORT}`);
 });
 

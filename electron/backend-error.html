@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <!-- The embedded backend may still be respawning. Retry automatically; once it answers,
+       this page is replaced by the real AniFlix UI. -->
+  <meta http-equiv="refresh" content="2;url=http://127.0.0.1:3001/" />
+  <title>AniFlix - 內建後端啟動失敗</title>
+  <style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #0b0b0f;
+      color: #e5e7eb;
+      font-family: "Segoe UI", "Microsoft JhengHei", system-ui, sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: min(720px, 100%);
+      background: #141419;
+      border: 1px solid #2a2a33;
+      border-radius: 18px;
+      padding: 28px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
+    }
+    h1 { margin: 0 0 8px; font-size: 20px; color: #fff; }
+    p { margin: 0 0 16px; color: #a1a1aa; line-height: 1.65; font-size: 13px; }
+    .reason {
+      background: #1f1214;
+      border: 1px solid #7f1d1d;
+      color: #fecaca;
+      border-radius: 12px;
+      padding: 12px 14px;
+      font: 12px/1.6 Consolas, monospace;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .log {
+      margin-top: 14px;
+      color: #71717a;
+      font: 11px/1.6 Consolas, monospace;
+      overflow-wrap: anywhere;
+    }
+    .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 22px; }
+    a, button {
+      appearance: none;
+      border: 1px solid #3f3f46;
+      border-radius: 10px;
+      background: #27272a;
+      color: #e4e4e7;
+      padding: 9px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    a.primary { background: #e50914; border-color: #e50914; color: #fff; }
+    .hint { margin-top: 14px; color: #71717a; font-size: 11px; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>AniFlix 內建後端沒有啟動</h1>
+    <p>
+      這個 App 應該自己啟動內建後端，不需要另外執行 server。現在後端沒有在
+      <code>127.0.0.1:3001</code> 回應，頁面會每 2 秒自動重試。
+    </p>
+    <div id="reason" class="reason">正在讀取錯誤原因…</div>
+    <div id="log" class="log"></div>
+    <div class="actions">
+      <a class="primary" href="http://127.0.0.1:3001/">立即重試</a>
+      <button type="button" onclick="location.reload()">重新載入錯誤頁</button>
+    </div>
+    <div class="hint">若持續失敗，請關閉 App 後重新開啟；詳細日誌在下方路徑。</div>
+  </main>
+  <script>
+    (() => {
+      const params = new URLSearchParams(location.search);
+      const reason = params.get('reason') || '未知錯誤';
+      const logPath = params.get('log') || '';
+      const reasonEl = document.getElementById('reason');
+      if (reasonEl) reasonEl.textContent = reason;
+      const logEl = document.getElementById('log');
+      if (logEl && logPath) logEl.textContent = 'Log: ' + logPath;
+    })();
+  </script>
+</body>
+</html>
