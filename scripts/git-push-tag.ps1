@@ -153,7 +153,13 @@ function Sync-GitRemoteState {
     }
 
     & $writeLog "↻ Syncing remote refs & tags (git fetch --all --tags --prune --prune-tags)..." "Cyan"
+
+    # Snapshot local tags so anything removed by --prune-tags is reported, never silently lost.
+    $tagsBefore = @((Invoke-GitCommand -GitArgs @("tag", "-l") -IgnoreError).Output -split '\r?\n' |
+        ForEach-Object { $_.Trim() } | Where-Object { $_ })
+
     $res = Invoke-GitCommand -GitArgs $fetchArgs -IgnoreError
+    $usedPruneTags = $res.Success
 
     if (-not $res.Success) {
         $fallbackArgs = if ($RemoteName) {
@@ -165,11 +171,21 @@ function Sync-GitRemoteState {
         if ($fallbackRes.Success) {
             & $writeLog "⚠ --prune-tags unsupported by this git build; used '--tags --prune' fallback." "Yellow"
             $res = $fallbackRes
+            $usedPruneTags = $false
         }
     }
 
     if ($res.Success) {
         & $writeLog "✔ Remote refs & tags synchronised (tags deleted on the web are pruned locally)." "Green"
+        if ($usedPruneTags -and $tagsBefore.Count -gt 0) {
+            $tagsAfter = @((Invoke-GitCommand -GitArgs @("tag", "-l") -IgnoreError).Output -split '\r?\n' |
+                ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            $prunedTags = @($tagsBefore | Where-Object { $tagsAfter -notcontains $_ })
+            if ($prunedTags.Count -gt 0) {
+                & $writeLog "ℹ Pruned $($prunedTags.Count) local-only tag(s) that do not exist on the remote: $($prunedTags -join ', ')" "Yellow"
+                & $writeLog "   (push them first if you want to keep them: git push <remote> $($prunedTags -join ' '))" "Yellow"
+            }
+        }
     } else {
         & $writeLog "⚠ Fetch failed (offline or missing credentials) — continuing with cached refs." "Yellow"
         if ($res.Output) { & $writeLog "   $($res.Output -split '\r?\n' | Select-Object -First 3)" "Yellow" }
@@ -637,11 +653,85 @@ function Invoke-GitReleaseWorkflow {
         }
     }
 
-    # Release notes used inside the annotated tag message
-    $releaseNotesText = if ($isRetagMode) {
-        (Invoke-GitCommand -GitArgs @("log", "-n", "15", "--pretty=format:* %s (%h)", $cleanTargetHash) -IgnoreError).Output
+    # Step 3.5: Integrate remote commits BEFORE the tag is created.
+    # Without this, a "non-fast-forward" push rejection happens after tagging and the release fails.
+    if (-not $isRetagMode -and $DoPush -and -not $IsDryRun) {
+        & $writeLog "[3.5/5] Checking remote divergence on '$targetRemote/$targetBranch'..." "Cyan"
+        # NOTE: no --prune-tags here — a release must never delete local-only tags.
+        [void](Invoke-GitCommand -GitArgs @("fetch", $targetRemote, "--tags", "--prune") -IgnoreError)
+
+        $upstreamRef = "$targetRemote/$targetBranch"
+        $upstreamCheck = Invoke-GitCommand -GitArgs @("rev-parse", "--verify", "$upstreamRef^{commit}") -IgnoreError
+
+        if ($upstreamCheck.Success -and $upstreamCheck.Output) {
+            $behindRes = Invoke-GitCommand -GitArgs @("rev-list", "--count", "HEAD..$upstreamRef") -IgnoreError
+            $behindCount = 0
+            $behindRaw = (($behindRes.Output -split '\r?\n') | Select-Object -First 1)
+            [void][int]::TryParse(([string]$behindRaw).Trim(), [ref]$behindCount)
+
+            if ($behindCount -gt 0) {
+                & $writeLog "↻ Remote is $behindCount commit(s) ahead — integrating before tagging." "Yellow"
+
+                $dirtyTracked = @((Invoke-GitCommand -GitArgs @("status", "--porcelain") -IgnoreError).Output -split '\r?\n' |
+                    Where-Object { $_.Trim() -and -not $_.StartsWith("??") })
+                if ($dirtyTracked.Count -gt 0) {
+                    throw ("Cannot integrate '$upstreamRef': the working tree still has $($dirtyTracked.Count) uncommitted tracked change(s). " +
+                        "Commit or stash them, then re-run the release.")
+                }
+
+                try {
+                    if ($DoPullRebase) {
+                        & $writeLog "   → git pull --rebase $targetRemote $targetBranch" "Cyan"
+                        [void](Invoke-GitCommand -GitArgs @("pull", "--rebase", $targetRemote, $targetBranch))
+                    } else {
+                        & $writeLog "   → git pull --no-rebase --no-edit $targetRemote $targetBranch (merge keeps existing tag targets valid)" "Cyan"
+                        [void](Invoke-GitCommand -GitArgs @("pull", "--no-rebase", "--no-edit", $targetRemote, $targetBranch))
+                    }
+                } catch {
+                    if ($DoPullRebase) {
+                        [void](Invoke-GitCommand -GitArgs @("rebase", "--abort") -IgnoreError)
+                    } else {
+                        [void](Invoke-GitCommand -GitArgs @("merge", "--abort") -IgnoreError)
+                    }
+                    throw ("Integrating '$upstreamRef' failed (merge/rebase conflict or network error). " +
+                        "Resolve it manually, then re-run the release. Details: $($_.Exception.Message)")
+                }
+
+                # HEAD moved: the tag must follow the NEW commit, not the pre-sync one.
+                $newHead = (Invoke-GitCommand -GitArgs @("rev-parse", "HEAD")).Output.Trim()
+                if ($newHead) {
+                    $cleanTargetHash = $newHead
+                    $shortTarget = if ($newHead.Length -gt 7) { $newHead.Substring(0, 7) } else { $newHead }
+                }
+                & $writeLog "✔ Integrated remote commit(s); HEAD is now $shortTarget (tag will be created here)." "Green"
+
+                $behindRes2 = Invoke-GitCommand -GitArgs @("rev-list", "--count", "HEAD..$upstreamRef") -IgnoreError
+                $behind2 = 0
+                $behindRaw2 = (($behindRes2.Output -split '\r?\n') | Select-Object -First 1)
+                [void][int]::TryParse(([string]$behindRaw2).Trim(), [ref]$behind2)
+                if ($behind2 -gt 0) {
+                    throw "Still $behind2 commit(s) behind '$upstreamRef' after integration — aborting before the tag is created."
+                }
+            } else {
+                & $writeLog "✔ Local branch is up to date with '$upstreamRef'." "Green"
+            }
+        } else {
+            & $writeLog "ℹ No upstream '$upstreamRef' found — skipping divergence check." "Cyan"
+        }
+    } elseif ($IsDryRun -and -not $isRetagMode -and $DoPush) {
+        & $writeLog "[Dry-Run] Would fetch and merge '$targetRemote/$targetBranch' if the remote is ahead." "Yellow"
+    }
+
+    # Release notes used inside the annotated tag message (computed AFTER any integration)
+    if ($isRetagMode) {
+        $releaseNotesText = (Invoke-GitCommand -GitArgs @("log", "-n", "15", "--pretty=format:* %s (%h)", $cleanTargetHash) -IgnoreError).Output
     } else {
-        $gitSummary.CommitNotes
+        $notesArgs = if ($gitSummary.LatestTag -and $gitSummary.LatestTag -ne "(none)") {
+            @("log", "--pretty=format:* %s (%h)", "$($gitSummary.LatestTag)..HEAD")
+        } else {
+            @("log", "--pretty=format:* %s (%h)", "-n", "15")
+        }
+        $releaseNotesText = (Invoke-GitCommand -GitArgs $notesArgs -IgnoreError).Output
     }
 
     # Step 4: Git Tag (always annotated, always pinned to the resolved commit)
@@ -681,23 +771,25 @@ function Invoke-GitReleaseWorkflow {
     & $writeLog "[5/5] Pushing to remote '$targetRemote'..." "Cyan"
     if ($DoPush) {
         if ($isRetagMode) {
-            & $writeLog "ℹ [Retag] Branch push and pull --rebase skipped — only the tag ref is updated." "Yellow"
+            & $writeLog "ℹ [Retag] Branch push skipped — only the tag ref is updated." "Yellow"
         } else {
-            if ($DoPullRebase) {
-                & $writeLog "↻ Pulling latest from $targetRemote/$targetBranch (--rebase)..." "Cyan"
-                if (-not $IsDryRun) {
-                    [void](Invoke-GitCommand -GitArgs @("pull", "--rebase", $targetRemote, $targetBranch))
-                    & $writeLog "✔ Rebased onto $targetRemote/$targetBranch." "Green"
-                } else {
-                    & $writeLog "[Dry-Run] Would run: git pull --rebase $targetRemote $targetBranch" "Yellow"
-                }
-            }
-
             if (-not $IsDryRun) {
                 $pushBranchArgs = @("push")
                 if ($ForceGitPush) { $pushBranchArgs += "--force-with-lease" }
                 $pushBranchArgs += @($targetRemote, $targetBranch)
-                [void](Invoke-GitCommand -GitArgs $pushBranchArgs)
+                $pushBranchRes = Invoke-GitCommand -GitArgs $pushBranchArgs -IgnoreError
+                if (-not $pushBranchRes.Success) {
+                    $pushText = [string]$pushBranchRes.Output
+                    if ($pushText -match '(non-fast-forward|\[rejected\]|fetch first|behind its remote)') {
+                        throw ("git push $targetRemote $targetBranch was rejected (non-fast-forward): the remote moved ahead during this release.`n" +
+                            "Recovery:`n" +
+                            "  1) git fetch $targetRemote`n" +
+                            "  2) git pull --no-rebase --no-edit $targetRemote $targetBranch   (or enable 'Pull --rebase Before Push')`n" +
+                            "  3) re-run the release.`n" +
+                            "Note: tag '$tagName' exists locally on $shortTarget but was NOT pushed.")
+                    }
+                    throw "git push $targetRemote $targetBranch failed (exit $($pushBranchRes.ExitCode)):`n$pushText"
+                }
                 & $writeLog "✔ Pushed branch '$targetBranch' to '$targetRemote'." "Green"
             } else {
                 $fBranch = if ($ForceGitPush) { "--force-with-lease " } else { "" }
@@ -717,7 +809,11 @@ function Invoke-GitReleaseWorkflow {
                 $pushTagArgs = @("push")
                 if ($ForceGitPush -and -not $ForceTagOverwrite) { $pushTagArgs += "--force" }
                 $pushTagArgs += @($targetRemote, "refs/tags/$tagName")
-                [void](Invoke-GitCommand -GitArgs $pushTagArgs)
+                $pushTagRes = Invoke-GitCommand -GitArgs $pushTagArgs -IgnoreError
+                if (-not $pushTagRes.Success) {
+                    throw ("Pushing tag '$tagName' to '$targetRemote' was rejected:`n$($pushTagRes.Output)`n" +
+                        "If the remote tag already exists with different history, enable Force Tag Overwrite (-ForceTag) to delete and re-push it.")
+                }
                 & $writeLog "✔ Pushed tag '$tagName' to '$targetRemote' via refs/tags/$tagName." "Green"
             } else {
                 if ($ForceTagOverwrite) {
@@ -1874,13 +1970,17 @@ GIT & RELEASE FLAGS:
   -UpdateChangelog     Prepend new version section & commit notes to CHANGELOG.md
   -ForceTag            Overwrite existing tag: delete the remote tag, then push refs/tags fresh
   -ForcePush           Push branch with --force-with-lease and tag with --force
-  -PullRebase          Run 'git pull --rebase' before pushing
+  -PullRebase          Rebase (instead of merge) when integrating remote commits before tagging
   -BuildFirst          Run 'vite build' verification before committing
   -NoCommit            Skip git add/commit (implied for -TargetCommit on an old commit)
   -NoTag               Skip creating git tag
   -NoPush              Skip pushing to remote
   -DeleteTag <tag>     Delete the specified tag locally, on remote, and its GitHub Release
   -DryRun, -d          Preview all commands without modifying files or git refs
+
+  NOTE: Before the tag is created the workflow fetches the remote and, when the branch
+        is behind it, integrates those commits first (merge by default, --rebase with
+        -PullRebase). A release therefore no longer dies with 'non-fast-forward'.
 
 TUI KEYS:
   [E] Fetch all remotes (prune + prune-tags)     [H] Pick a target commit by number (last 15)
