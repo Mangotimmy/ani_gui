@@ -2,10 +2,19 @@ import { spawn } from 'child_process';
 import path from 'path';
 import fs from 'fs';
 import { findBinary } from './environment.js';
+import { getMpvGpuArgs } from './gpuProfile.js';
 
-export function launchMpv({ streamUrl, title, subtitleUrl, referer, profile = 'igpu', enableUpscale = false }) {
+export function launchMpv({
+  streamUrl,
+  title,
+  subtitleUrl,
+  referer,
+  profile = 'igpu',
+  enableUpscale = false,
+  gpuProfile = 'auto',
+  upscaleEngine = 'off'
+}) {
   const mpvExecutable = findBinary('mpv', 'mpv');
-  const isHighQuality = profile === 'high-quality' || enableUpscale === true;
 
   const args = [
     streamUrl,
@@ -13,27 +22,8 @@ export function launchMpv({ streamUrl, title, subtitleUrl, referer, profile = 'i
     '--geometry=1280x720',
     '--autofit=85%',
     '--hr-seek=yes',
-    '--gpu-context=d3d11'
+    ...getMpvGpuArgs({ gpuProfile, mpvProfile: profile, upscaleEngine, enableUpscale })
   ];
-
-  if (isHighQuality) {
-    // High-Quality Profile for Dedicated GPUs
-    args.push(
-      '--hwdec=auto-safe',
-      '--vo=gpu-next,gpu',
-      '--scale=spline36',
-      '--cscale=spline36',
-      '--video-sync=display-resample'
-    );
-  } else {
-    // iGPU Low-Power / Intel QuickSync Profile (0% 3D engine overhead)
-    args.push(
-      '--hwdec=d3d11va,auto-safe',
-      '--vo=gpu',
-      '--scale=bilinear',
-      '--cscale=bilinear'
-    );
-  }
 
   if (referer) {
     args.push(`--referrer=${referer}`);

@@ -903,8 +903,16 @@ export default function VideoPlayer({
         selectedSub: selectedSubIndex === -1 ? 'Off' : subtitles[selectedSubIndex]?.lang || '—',
         streamUrl: rawStreamUrl ? rawStreamUrl.slice(0, 60) + '…' : streamUrl ? streamUrl.slice(0, 60) + '…' : '—',
         gpuProfile: gpuSettings?.gpuProfile || '—',
-        hwDecode: gpuDecodeStatusRef.current === true ? 'ON' : gpuDecodeStatusRef.current === false ? 'SW' : 'AUTO',
-        upscale: isFsrActive ? 'ON' : (gpuSettings?.enableUpscale ? 'ON' : 'OFF'),
+        hwDecode: gpuDecodeStatusRef.current?.hwDecodeActive === true
+          ? `ON${gpuDecodeStatusRef.current?.hwDecodeCodecs?.length ? ` (${gpuDecodeStatusRef.current.hwDecodeCodecs.slice(0, 3).join('/')})` : ''}`
+          : gpuDecodeStatusRef.current?.hwDecodeActive === false
+            ? 'SW'
+            : 'AUTO',
+        upscale: gpuSettings?.upscaleEngine === 'nvidia-vsr'
+          ? 'RTX VSR'
+          : gpuSettings?.upscaleEngine === 'intel-vsr'
+            ? 'Intel VSR'
+            : (isFsrActive ? 'FSR ON' : (gpuSettings?.enableUpscale ? 'ON' : 'OFF')),
         audioMode,
         episode,
       });
@@ -913,7 +921,7 @@ export default function VideoPlayer({
       window.aniflixDesktop.desktop.getGpuStatus()
         .then((res) => {
           if (res && typeof res.hwDecodeActive === 'boolean') {
-            gpuDecodeStatusRef.current = res.hwDecodeActive;
+            gpuDecodeStatusRef.current = res;
             updateStats();
           }
         })
@@ -3314,11 +3322,14 @@ export default function VideoPlayer({
         return;
       }
 
+      // Hardware VSR (Intel VSR / NVIDIA RTX VSR) executes on Chromium's DirectComposition
+      // video overlay plane: covering <video> with a WebGL2 <canvas> would bypass VSR.
+      const hardwareVsrActive = gpuSettings?.upscaleEngine === 'intel-vsr' || gpuSettings?.upscaleEngine === 'nvidia-vsr';
       // fsrAutoEnableBelow1080p: automatically upscale sub-1080p sources, except when user chose
-      // iGPU power-saving mode without explicitly turning FSR on (keeps 0% 3D shader overhead).
-      const isIgpuPowerSave = (gpuSettings?.gpuProfile || 'igpu') === 'igpu';
-      const autoEnable = fsrAutoEnableSetting && !isIgpuPowerSave && sourceHeight < 1080;
-      const requested = !fsrManualOffRef.current && (fsrSettingEnabled || autoEnable);
+      // iGPU power-saving mode or hardware VSR without explicitly turning FSR on.
+      const isIgpuPowerSave = ['igpu', 'intel-igpu'].includes(gpuSettings?.gpuProfile || 'igpu');
+      const autoEnable = fsrAutoEnableSetting && !isIgpuPowerSave && !hardwareVsrActive && sourceHeight < 1080;
+      const requested = !hardwareVsrActive && !fsrManualOffRef.current && (fsrSettingEnabled || autoEnable);
       // Never upscale something that already resolves at the display's device pixel height.
       const belowVisibleResolution = sourceHeight < visibleHeight * dpr * 0.95;
       const shouldRun = requested && belowVisibleResolution && video.readyState >= 2;
@@ -5206,7 +5217,13 @@ export default function VideoPlayer({
                 >
                   <Sparkles className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   <span className="hidden sm:inline">
-                    {isFsrActive ? (fsrBackend === 'canvas2d' ? 'FSR Lite' : 'FSR ON') : 'FSR'}
+                    {gpuSettings?.upscaleEngine === 'nvidia-vsr'
+                      ? 'RTX VSR'
+                      : gpuSettings?.upscaleEngine === 'intel-vsr'
+                        ? 'Intel VSR'
+                        : isFsrActive
+                          ? (fsrBackend === 'canvas2d' ? 'FSR Lite' : 'FSR ON')
+                          : 'FSR'}
                   </span>
                 </button>
 

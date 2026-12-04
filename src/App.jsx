@@ -492,8 +492,36 @@ function hasHomeCache() {
     return list.filter(a => !a.isAdult && !(a.genres && a.genres.includes('Hentai')));
   }, [hideR18]);
 
+  // Sort mode for 熱門新番 (New Series): newest date first, oldest date first, or popularity order.
+  const [trendingSort, setTrendingSort] = useState('newest');
+
+  const getAnimeReleaseDateKey = useCallback((anime) => {
+    if (!anime || typeof anime !== 'object') return 0;
+    const sd = anime.startDate || {};
+    const year = Number(sd.year || anime.seasonYear || 0);
+    if (!year) return 0;
+    const seasonMonthMap = { WINTER: 1, SPRING: 4, SUMMER: 7, FALL: 10 };
+    const month = Number(sd.month || seasonMonthMap[String(anime.season || '').toUpperCase()] || 1);
+    const day = Number(sd.day || 1);
+    return year * 10000 + month * 100 + day;
+  }, []);
+
   // Memoized carousel pipelines - Prevents array re-allocations and stops UI draw thrashing
-  const filteredTrending = useMemo(() => filterAnimeList(trending), [trending, filterAnimeList]);
+  // 熱門新番 (New Series): strictly filter to current year and sort by newest/oldest release date or popularity.
+  const filteredTrending = useMemo(() => {
+    const base = filterAnimeList(trending);
+    const currentYearOnly = base.filter((a) => {
+      const yr = Number(a?.seasonYear || a?.startDate?.year || 0);
+      return yr === CURRENT_YEAR;
+    });
+    const list = currentYearOnly.length > 0 ? [...currentYearOnly] : [...base];
+    if (trendingSort === 'newest') {
+      list.sort((a, b) => getAnimeReleaseDateKey(b) - getAnimeReleaseDateKey(a));
+    } else if (trendingSort === 'oldest') {
+      list.sort((a, b) => getAnimeReleaseDateKey(a) - getAnimeReleaseDateKey(b));
+    }
+    return list;
+  }, [trending, filterAnimeList, trendingSort, getAnimeReleaseDateKey]);
   const filteredTopRated = useMemo(() => filterAnimeList(topRated), [topRated, filterAnimeList]);
   const filteredAction = useMemo(() => filterAnimeList(actionAnimes), [actionAnimes, filterAnimeList]);
   const filteredFantasy = useMemo(() => filterAnimeList(fantasyAnimes), [fantasyAnimes, filterAnimeList]);
@@ -833,6 +861,7 @@ function hasHomeCache() {
     } catch {}
     return {
       gpuProfile: 'igpu',
+      upscaleEngine: 'off',
       enableUpscale: false,
       enableBackdropBlur: false,
       mpvProfile: 'igpu'
@@ -928,6 +957,7 @@ function hasHomeCache() {
           const merged = {
             ...prev,
             ...(d.gpuProfile !== undefined ? { gpuProfile: d.gpuProfile } : {}),
+            ...(d.upscaleEngine !== undefined ? { upscaleEngine: d.upscaleEngine } : {}),
             ...(d.enableUpscale !== undefined ? { enableUpscale: d.enableUpscale } : {}),
             ...(d.enableBackdropBlur !== undefined ? { enableBackdropBlur: d.enableBackdropBlur } : {}),
             ...(d.mpvProfile !== undefined ? { mpvProfile: d.mpvProfile } : {})
@@ -1907,6 +1937,7 @@ function hasHomeCache() {
       const updated = {
         ...prev,
         ...(settings.gpuProfile !== undefined ? { gpuProfile: settings.gpuProfile } : {}),
+        ...(settings.upscaleEngine !== undefined ? { upscaleEngine: settings.upscaleEngine } : {}),
         ...(settings.enableUpscale !== undefined ? { enableUpscale: settings.enableUpscale } : {}),
         ...(settings.enableBackdropBlur !== undefined ? { enableBackdropBlur: settings.enableBackdropBlur } : {}),
         ...(settings.mpvProfile !== undefined ? { mpvProfile: settings.mpvProfile } : {})
@@ -1934,6 +1965,7 @@ function hasHomeCache() {
           const synced = {
             ...prev,
             ...(merged.gpuProfile !== undefined ? { gpuProfile: merged.gpuProfile } : {}),
+            ...(merged.upscaleEngine !== undefined ? { upscaleEngine: merged.upscaleEngine } : {}),
             ...(merged.enableUpscale !== undefined ? { enableUpscale: merged.enableUpscale } : {}),
             ...(merged.enableBackdropBlur !== undefined ? { enableBackdropBlur: merged.enableBackdropBlur } : {}),
             ...(merged.mpvProfile !== undefined ? { mpvProfile: merged.mpvProfile } : {})
@@ -1981,6 +2013,7 @@ function hasHomeCache() {
       {/* Desktop title bar: drag strip under the native window controls */}
       {isDesktopShell && (
         <div className="desktop-titlebar" aria-hidden="true">
+          <img src="/icon.png" alt="" className="w-4 h-4 rounded-sm mr-2 object-cover" />
           <span className="desktop-titlebar__brand">AniFlix</span>
         </div>
       )}
@@ -2461,8 +2494,34 @@ function hasHomeCache() {
                   <div className="flex items-center justify-between mb-6 flex-wrap gap-3">
                     <div className="flex items-center gap-2">
                       <IconComp className={`w-6 h-6 ${config.color}`} />
-                      <h2 className="text-2xl font-black text-white">{config.title} ({config.list.length})</h2>
+                      <h2 className="text-2xl font-black text-white">
+                        {config.title}
+                        {activeTab === 'trending' ? ` · ${CURRENT_YEAR}` : ''} ({config.list.length})
+                      </h2>
                     </div>
+                    {activeTab === 'trending' && (
+                      <div className="flex items-center gap-1.5 bg-zinc-900/90 border border-zinc-800 rounded-full p-1">
+                        {[
+                          { id: 'newest', label: currentLang === 'en' ? 'Newest Date' : '最新日期' },
+                          { id: 'oldest', label: currentLang === 'en' ? 'Oldest Date' : '較舊日期' },
+                          { id: 'popular', label: currentLang === 'en' ? 'Popular' : '熱門排序' }
+                        ].map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setTrendingSort(opt.id)}
+                            aria-pressed={trendingSort === opt.id}
+                            className={`px-3 py-1 rounded-full text-xs font-bold transition-colors cursor-pointer ${
+                              trendingSort === opt.id
+                                ? 'bg-[#E50914] text-white shadow-sm'
+                                : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
 
                   {config.list.length === 0 && isTabFetching ? (
@@ -2544,24 +2603,96 @@ function hasHomeCache() {
               </div>
             )}
 
-            {/* Continue Watching Carousel (only rendered when watch history has items) */}
-            {!isLoading && activeTab === 'home' && filteredWatchHistoryAnimes.length > 0 && (
+            {/* Home Page Bounded Series Carousels (no ∞ 無限載入) */}
+            {!isLoading && activeTab === 'home' && (
               <div className="space-y-6 relative z-20 -mt-8 md:-mt-12">
-                <AnimeCarousel
-                  title={t('continueWatching')}
-                  subtitle={t('continueWatchingSub')}
-                  icon={History}
-                  animes={filteredWatchHistoryAnimes}
-                  currentLang={currentLang}
-                  onPlay={(anime) => {
-                    const historyItem = watchHistory.find(w => w.anime?.id === anime.id);
-                    handlePlay(anime, historyItem?.episode || 1);
-                  }}
-                  onDownload={handleOpenBatchDownload}
-                  onMoreInfo={handleMoreInfo}
-                  favoriteIds={favoriteIds}
-                  onToggleFavorite={handleToggleFavorite}
-                />
+                {filteredWatchHistoryAnimes.length > 0 && (
+                  <AnimeCarousel
+                    title={t('continueWatching')}
+                    subtitle={t('continueWatchingSub')}
+                    icon={History}
+                    animes={filteredWatchHistoryAnimes}
+                    currentLang={currentLang}
+                    onPlay={(anime) => {
+                      const historyItem = watchHistory.find(w => w.anime?.id === anime.id);
+                      handlePlay(anime, historyItem?.episode || 1);
+                    }}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                )}
+                {filteredTrending.length > 0 && (
+                  <AnimeCarousel
+                    title={`${t('trending')} · ${CURRENT_YEAR}`}
+                    subtitle={t('trendingSub')}
+                    icon={Flame}
+                    animes={filteredTrending}
+                    currentLang={currentLang}
+                    onPlay={handlePlay}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                )}
+                {filteredUpcoming.length > 0 && (
+                  <AnimeCarousel
+                    title={t('upcoming')}
+                    subtitle={t('upcomingSub')}
+                    icon={Clock}
+                    animes={filteredUpcoming}
+                    currentLang={currentLang}
+                    onPlay={handlePlay}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                )}
+                {filteredTopRated.length > 0 && (
+                  <AnimeCarousel
+                    title={t('highScoreClassics')}
+                    subtitle={t('highScoreClassicsSub')}
+                    icon={Trophy}
+                    animes={filteredTopRated}
+                    currentLang={currentLang}
+                    onPlay={handlePlay}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                )}
+                {filteredAction.length > 0 && (
+                  <AnimeCarousel
+                    title={t('actionCarousel')}
+                    subtitle={t('actionCarouselSub')}
+                    icon={Swords}
+                    animes={filteredAction}
+                    currentLang={currentLang}
+                    onPlay={handlePlay}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                )}
+                {filteredFantasy.length > 0 && (
+                  <AnimeCarousel
+                    title={t('fantasyCarousel')}
+                    subtitle={t('fantasyCarouselSub')}
+                    icon={Sparkles}
+                    animes={filteredFantasy}
+                    currentLang={currentLang}
+                    onPlay={handlePlay}
+                    onDownload={handleOpenBatchDownload}
+                    onMoreInfo={handleMoreInfo}
+                    favoriteIds={favoriteIds}
+                    onToggleFavorite={handleToggleFavorite}
+                  />
+                )}
               </div>
             )}
           </>

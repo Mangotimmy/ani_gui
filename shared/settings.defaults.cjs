@@ -200,6 +200,7 @@ const SETTING_RANGES = {
 
 const LEGACY_DEFAULTS = {
   gpuProfile: 'igpu',
+  upscaleEngine: 'off',
   enableUpscale: false,
   enableBackdropBlur: false,
   mpvProfile: 'igpu',
@@ -323,6 +324,7 @@ const SETTING_SCOPE = {
 
 const LEGACY_SETTING_SCOPE = {
   gpuProfile: 'desktop',
+  upscaleEngine: 'desktop',
   enableUpscale: 'desktop',
   enableBackdropBlur: 'desktop',
   mpvProfile: 'server',

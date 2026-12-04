@@ -4,6 +4,11 @@ import './services/migrateData.js';
 import './services/dnsFallback.js';
 import express from 'express';
 import cors from 'cors';
+import {
+  VALID_GPU_PROFILES,
+  VALID_UPSCALE_ENGINES,
+  probeFfmpegGpuCapabilities
+} from './services/gpuProfile.js';
 import { 
   getTrending, 
   getPopular, 
@@ -91,6 +96,7 @@ const DEFAULT_ENABLED_SOURCES = {
 // legacy keys that older features still read (GPU profile, sources, Bahamut cookie, ...).
 const LEGACY_SETTING_KEYS = [
   'gpuProfile',
+  'upscaleEngine',
   'enableUpscale',
   'enableBackdropBlur',
   'mpvProfile',
@@ -114,8 +120,11 @@ function coerceLegacySettings(patch = {}) {
   const clean = {};
   if (!patch || typeof patch !== 'object') return clean;
 
-  if (patch.gpuProfile !== undefined && ['igpu', 'standard', 'software'].includes(patch.gpuProfile)) {
+  if (patch.gpuProfile !== undefined && VALID_GPU_PROFILES.includes(patch.gpuProfile)) {
     clean.gpuProfile = patch.gpuProfile;
+  }
+  if (patch.upscaleEngine !== undefined && VALID_UPSCALE_ENGINES.includes(patch.upscaleEngine)) {
+    clean.upscaleEngine = patch.upscaleEngine;
   }
   if (patch.enableUpscale !== undefined) clean.enableUpscale = Boolean(patch.enableUpscale);
   if (patch.enableBackdropBlur !== undefined) clean.enableBackdropBlur = Boolean(patch.enableBackdropBlur);
@@ -222,7 +231,8 @@ function applyDownloaderSettings(settings) {
     downloadDir: settings.downloadDir,
     maxConcurrent: settings.maxConcurrentDownloads,
     speedLimitMBps: settings.downloadSpeedLimitMBps,
-    autoEmbedSubtitles: settings.autoEmbedSubtitlesInDownload
+    autoEmbedSubtitles: settings.autoEmbedSubtitlesInDownload,
+    gpuProfile: settings.gpuProfile
   });
 }
 
@@ -834,7 +844,7 @@ app.post('/api/stream', async (req, res) => {
 });
 
 app.post('/api/play/mpv', (req, res) => {
-  const { streamUrl, title, subtitleUrl, referer, profile, enableUpscale } = req.body;
+  const { streamUrl, title, subtitleUrl, referer, profile, enableUpscale, gpuProfile, upscaleEngine } = req.body;
   if (!streamUrl) {
     return res.status(400).json({ success: false, error: 'streamUrl is required' });
   }
@@ -842,6 +852,8 @@ app.post('/api/play/mpv', (req, res) => {
   const appSettings = getAppSettings();
   const effectiveProfile = profile || appSettings.mpvProfile || 'igpu';
   const effectiveUpscale = enableUpscale !== undefined ? enableUpscale : (appSettings.enableUpscale || false);
+  const effectiveGpuProfile = gpuProfile || appSettings.gpuProfile || 'auto';
+  const effectiveUpscaleEngine = upscaleEngine || appSettings.upscaleEngine || 'off';
 
   const result = launchMpv({
     streamUrl,
@@ -849,9 +861,27 @@ app.post('/api/play/mpv', (req, res) => {
     subtitleUrl,
     referer,
     profile: effectiveProfile,
-    enableUpscale: effectiveUpscale
+    enableUpscale: effectiveUpscale,
+    gpuProfile: effectiveGpuProfile,
+    upscaleEngine: effectiveUpscaleEngine
   });
   res.json(result);
+});
+
+// Detect local FFmpeg hardware decode/encode capabilities (NVIDIA NVENC, Intel QSV, AMD AMF).
+app.get('/api/system/gpu', async (_req, res) => {
+  try {
+    const ffmpeg = await probeFfmpegGpuCapabilities();
+    const s = getAppSettings();
+    res.json({
+      success: true,
+      gpuProfile: s.gpuProfile || 'igpu',
+      upscaleEngine: s.upscaleEngine || 'off',
+      ffmpeg
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Recently aired episodes of the user's favorites (notification feed)

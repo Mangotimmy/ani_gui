@@ -170,6 +170,7 @@ export const SETTING_SCOPE = {
 
 export const LEGACY_SETTING_SCOPE = {
   gpuProfile: 'desktop',
+  upscaleEngine: 'desktop',
   enableUpscale: 'desktop',
   enableBackdropBlur: 'desktop',
   mpvProfile: 'server',
@@ -186,6 +187,7 @@ export const LEGACY_SETTING_SCOPE = {
 // server still accepts them, so the bridge must forward them unchanged.
 export const LEGACY_SETTING_KEYS = [
   'gpuProfile',
+  'upscaleEngine',
   'enableUpscale',
   'enableBackdropBlur',
   'mpvProfile',

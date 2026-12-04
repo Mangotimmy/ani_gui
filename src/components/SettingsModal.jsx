@@ -489,12 +489,14 @@ export default function SettingsModal({
 
   // GPU & performance profile states (legacy keys)
   const [gpuProfile, setGpuProfile] = useState(gpuSettings?.gpuProfile || 'igpu');
+  const [upscaleEngine, setUpscaleEngine] = useState(gpuSettings?.upscaleEngine || 'off');
   const [enableUpscale, setEnableUpscale] = useState(gpuSettings?.enableUpscale ?? false);
   const [enableBackdropBlur, setEnableBackdropBlur] = useState(gpuSettings?.enableBackdropBlur ?? false);
   const [mpvProfile, setMpvProfile] = useState(gpuSettings?.mpvProfile || 'igpu');
   const [gpuSavedNotice, setGpuSavedNotice] = useState(false);
   const [gpuRestartNeeded, setGpuRestartNeeded] = useState(false);
   const [liveGpuStatus, setLiveGpuStatus] = useState(null);
+  const [ffmpegGpuInfo, setFfmpegGpuInfo] = useState(null);
 
   const powershellSectionRef = useRef(null);
   const [isHighlightingPs, setIsHighlightingPs] = useState(false);
@@ -513,6 +515,12 @@ export default function SettingsModal({
         })
         .catch(() => {});
     }
+    fetch('/api/system/gpu')
+      .then(r => r.json())
+      .then((d) => {
+        if (!cancelled && d?.success && d.ffmpeg) setFfmpegGpuInfo(d.ffmpeg);
+      })
+      .catch(() => {});
 
     setIsLoadingSettings(true);
     setLoadError(false);
@@ -557,6 +565,7 @@ export default function SettingsModal({
   useEffect(() => {
     if (!gpuSettings) return;
     if (gpuSettings.gpuProfile) setGpuProfile(gpuSettings.gpuProfile);
+    if (gpuSettings.upscaleEngine) setUpscaleEngine(gpuSettings.upscaleEngine);
     if (gpuSettings.enableUpscale !== undefined) setEnableUpscale(gpuSettings.enableUpscale);
     if (gpuSettings.enableBackdropBlur !== undefined) setEnableBackdropBlur(gpuSettings.enableBackdropBlur);
     if (gpuSettings.mpvProfile) setMpvProfile(gpuSettings.mpvProfile);
@@ -951,12 +960,25 @@ export default function SettingsModal({
   // ---------------------------------------------------------------------------
   const handleUpdateGpuOption = (key, value) => {
     const nextGpuProfile = key === 'gpuProfile' ? value : gpuProfile;
-    const nextEnableUpscale = key === 'enableUpscale' ? value : enableUpscale;
+    const nextUpscaleEngine = key === 'upscaleEngine' ? value : upscaleEngine;
+    const nextEnableUpscale = key === 'enableUpscale'
+      ? value
+      : (key === 'upscaleEngine' ? value !== 'off' : enableUpscale);
     const nextEnableBackdropBlur = key === 'enableBackdropBlur' ? value : enableBackdropBlur;
     const nextMpvProfile = key === 'mpvProfile' ? value : mpvProfile;
 
     if (key === 'gpuProfile') {
       setGpuProfile(value);
+      setGpuRestartNeeded(true);
+    }
+    if (key === 'upscaleEngine') {
+      setUpscaleEngine(value);
+      setEnableUpscale(value !== 'off');
+      // Hardware VSR (Intel VSR / NVIDIA RTX VSR) runs on DirectComposition overlays (must keep WebGL2 FSR OFF);
+      // selecting 'fsr' turns WebGL2 FSR ON; selecting 'off' turns both OFF.
+      const fsrOn = value === 'fsr';
+      setSettings(prev => ({ ...prev, enableFsrUpscaling: fsrOn }));
+      onUpdateAppSettings?.({ enableFsrUpscaling: fsrOn }, { persisted: false });
       setGpuRestartNeeded(true);
     }
     if (key === 'enableUpscale') {
@@ -970,10 +992,12 @@ export default function SettingsModal({
 
     onUpdateGpuSettings?.({
       gpuProfile: nextGpuProfile,
+      upscaleEngine: nextUpscaleEngine,
       enableUpscale: nextEnableUpscale,
       enableBackdropBlur: nextEnableBackdropBlur,
       mpvProfile: nextMpvProfile,
-      ...(key === 'enableUpscale' ? { enableFsrUpscaling: Boolean(value) } : {})
+      ...(key === 'enableUpscale' ? { enableFsrUpscaling: Boolean(value) } : {}),
+      ...(key === 'upscaleEngine' ? { enableFsrUpscaling: value === 'fsr' } : {})
     });
     setGpuSavedNotice(true);
     setTimeout(() => setGpuSavedNotice(false), 2000);
@@ -1058,7 +1082,7 @@ export default function SettingsModal({
       return ['enabledSources', 'enableWebEmbedFallback', 'customEmbedTemplate', 'bahamutCookie'];
     }
     if (categoryId === 'system') {
-      return ['gpuProfile', 'enableUpscale', 'enableBackdropBlur', 'mpvProfile'];
+      return ['gpuProfile', 'upscaleEngine', 'enableUpscale', 'enableBackdropBlur', 'mpvProfile'];
     }
     return [];
   };
@@ -1086,6 +1110,7 @@ export default function SettingsModal({
       )));
       if (isDesktopRuntime && resetGpu) {
         setGpuProfile('igpu');
+        setUpscaleEngine('off');
         setEnableUpscale(false);
         setEnableBackdropBlur(false);
       }
@@ -1593,20 +1618,37 @@ export default function SettingsModal({
               </div>
               <div>
                 <h4 className="text-sm font-bold text-white">{txt.gpuTitle}</h4>
-                <p className="text-xs text-zinc-400 mt-0.5">{txt.gpuDesc}</p>
+                <p className="text-xs text-zinc-400 mt-0.5">
+                  {liveGpuStatus?.detectedGpuName
+                    ? `偵測到顯卡：${liveGpuStatus.detectedGpuName}`
+                    : txt.gpuDesc}
+                </p>
               </div>
             </div>
             <div className="flex items-center gap-2 flex-wrap">
               {liveGpuStatus && (
                 <span
-                  title={`video_decode: ${liveGpuStatus.features?.video_decode || 'unknown'} | compositing: ${liveGpuStatus.features?.gpu_compositing || 'unknown'}`}
+                  title={`Renderer: ${liveGpuStatus.glRenderer || '—'} | video_decode: ${liveGpuStatus.features?.video_decode || 'unknown'}`}
                   className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1.5 ${
                     liveGpuStatus.hwDecodeActive
                       ? 'text-emerald-300 bg-emerald-950/40 border-emerald-600/50'
                       : 'text-amber-300 bg-amber-950/40 border-amber-600/50'
                   }`}
                 >
-                  <span>{liveGpuStatus.hwDecodeActive ? 'GPU 硬解: 啟用' : 'GPU 硬解: 軟體/停用'}</span>
+                  <span>
+                    {liveGpuStatus.hwDecodeActive
+                      ? `GPU 硬解: 啟用${liveGpuStatus.hwDecodeCodecs?.length ? ` (${liveGpuStatus.hwDecodeCodecs.join('/')})` : ''}`
+                      : 'GPU 硬解: 軟體/停用'}
+                  </span>
+                </span>
+              )}
+              {ffmpegGpuInfo?.encode && (ffmpegGpuInfo.encode.nvenc || ffmpegGpuInfo.encode.qsv || ffmpegGpuInfo.encode.amf) && (
+                <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full border border-sky-600/50 bg-sky-950/40 text-sky-300">
+                  編碼: {[
+                    ffmpegGpuInfo.encode.nvenc && 'NVENC',
+                    ffmpegGpuInfo.encode.qsv && 'QSV',
+                    ffmpegGpuInfo.encode.amf && 'AMF'
+                  ].filter(Boolean).join(' / ')}
                 </span>
               )}
               {gpuSavedNotice && (
@@ -1618,38 +1660,81 @@ export default function SettingsModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-3">
             {[
-              { id: 'igpu', title: 'iGPU 極限省電', badge: '推薦內顯', desc: 'Intel QuickSync / AMD 內顯，0% 3D 負載', icon: Zap },
-              { id: 'standard', title: '標準硬體加速', badge: 'Direct3D 11', desc: '適合 NVIDIA / AMD 獨立顯卡', icon: Monitor },
-              { id: 'software', title: 'CPU 軟體相容', badge: '停用 GPU', desc: '純軟體渲染，相容性除錯', icon: Cpu }
-            ].map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleUpdateGpuOption('gpuProfile', item.id)}
-                aria-pressed={gpuProfile === item.id}
-                className={`flex flex-col text-left p-3.5 rounded-xl border transition-all cursor-pointer select-none active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
-                  gpuProfile === item.id
-                    ? 'bg-red-950/40 border-red-500 ring-2 ring-red-500/70 text-white'
-                    : 'bg-zinc-800/40 border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 hover:bg-zinc-800/60'
-                }`}
-              >
-                <div className="flex items-center justify-between w-full mb-1">
-                  <item.icon className={`w-4 h-4 ${gpuProfile === item.id ? 'text-red-400' : 'text-zinc-500'}`} />
-                  <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono font-bold ${
-                    gpuProfile === item.id ? 'bg-red-500/20 text-red-300' : 'bg-zinc-800 text-zinc-500'
-                  }`}>
-                    {item.badge}
+              { id: 'auto', aliases: ['standard'], title: '自動偵測 (Auto)', badge: 'D3D11', desc: '自動依顯卡套用最佳硬體解碼與編碼', icon: Sparkles },
+              { id: 'intel-igpu', aliases: ['igpu'], title: 'Intel iGPU 省電', badge: 'QuickSync', desc: 'Intel UHD / Iris Xe 硬解編碼，0% 3D 負載', icon: Zap },
+              { id: 'intel-arc', aliases: [], title: 'Intel Arc 獨顯', badge: 'QSV + AV1', desc: 'Intel Arc A/B 系列 QSV 硬解與 AV1 加速', icon: Monitor },
+              { id: 'nvidia', aliases: [], title: 'NVIDIA GeForce', badge: 'NVDEC/NVENC', desc: 'NVIDIA CUDA / NVDEC 硬解與 NVENC 編碼', icon: Monitor },
+              { id: 'amd', aliases: [], title: 'AMD Radeon', badge: 'VCN / AMF', desc: 'AMD D3D11VA 硬解與 AMF 硬體編碼', icon: Monitor },
+              { id: 'software', aliases: [], title: 'CPU 軟體相容', badge: '停用 GPU', desc: '純軟體渲染，相容性除錯模式', icon: Cpu }
+            ].map((item) => {
+              const isSelected = gpuProfile === item.id || item.aliases.includes(gpuProfile);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleUpdateGpuOption('gpuProfile', item.id)}
+                  aria-pressed={isSelected}
+                  className={`flex flex-col text-left p-3 rounded-xl border transition-colors cursor-pointer select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 ${
+                    isSelected
+                      ? 'bg-red-950/40 border-red-500 ring-1 ring-red-500/70 text-white'
+                      : 'bg-zinc-800/40 border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200 hover:bg-zinc-800/60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between w-full mb-1">
+                    <item.icon className={`w-4 h-4 ${isSelected ? 'text-red-400' : 'text-zinc-500'}`} />
+                    <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono font-bold ${
+                      isSelected ? 'bg-red-500/20 text-red-300' : 'bg-zinc-800 text-zinc-500'
+                    }`}>
+                      {item.badge}
+                    </span>
+                  </div>
+                  <span className="text-xs font-bold text-white flex items-center justify-between">
+                    <span>{item.title}</span>
+                    {isSelected && <Check className="w-3.5 h-3.5 text-red-400" />}
                   </span>
-                </div>
-                <span className="text-xs font-bold text-white flex items-center justify-between">
-                  <span>{item.title}</span>
-                  {gpuProfile === item.id && <Check className="w-3.5 h-3.5 text-red-400" />}
-                </span>
-                <span className="text-[11px] text-zinc-400 mt-1 leading-snug">{item.desc}</span>
-              </button>
-            ))}
+                  <span className="text-[11px] text-zinc-400 mt-1 leading-snug">{item.desc}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Upscaling Engine Selector: Intel VSR / NVIDIA RTX VSR / WebGL2 FSR */}
+          <div className="mt-3 pt-3 border-t border-zinc-800/80">
+            <div className="text-xs font-bold text-zinc-200 mb-2 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-amber-400" />
+              <span>超解析度升頻引擎 (VSR / FSR)</span>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {[
+                { id: 'off', title: '關閉 (原生)', desc: '零額外 GPU 負載' },
+                { id: 'intel-vsr', title: 'Intel VSR', desc: 'Intel iGPU / Arc 硬體超解析度' },
+                { id: 'nvidia-vsr', title: 'NVIDIA RTX VSR', desc: 'RTX 顯卡硬體 AI 超解析度' },
+                { id: 'fsr', title: 'AMD / WebGL FSR', desc: '全顯卡通用 EASU+RCAS' }
+              ].map((eng) => {
+                const active = upscaleEngine === eng.id;
+                return (
+                  <button
+                    key={eng.id}
+                    type="button"
+                    onClick={() => handleUpdateGpuOption('upscaleEngine', eng.id)}
+                    aria-pressed={active}
+                    className={`text-left p-2.5 rounded-xl border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-amber-950/35 border-amber-500/70 text-white'
+                        : 'bg-zinc-800/40 border-zinc-800 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200'
+                    }`}
+                  >
+                    <div className="text-xs font-bold flex items-center justify-between">
+                      <span>{eng.title}</span>
+                      {active && <Check className="w-3.5 h-3.5 text-amber-400" />}
+                    </div>
+                    <div className="text-[10px] text-zinc-400 mt-0.5 leading-snug">{eng.desc}</div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 mt-3">

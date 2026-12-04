@@ -289,8 +289,12 @@ let appSettings = mergeWithDefaults(rawSettings);
 let legacySettings = { ...LEGACY_DEFAULTS, ...rawSettings };
 
 // --- Chromium switches (must be applied before app.whenReady()) --------------------
+const VALID_GPU_PROFILES = ['auto', 'igpu', 'intel-igpu', 'intel-arc', 'nvidia', 'amd', 'standard', 'software'];
+const VALID_UPSCALE_ENGINES = ['off', 'auto', 'intel-vsr', 'nvidia-vsr', 'fsr'];
+
 function configureCommandLine() {
-  const legacyGpuProfile = String(legacySettings.gpuProfile || 'igpu');
+  const legacyGpuProfile = String(legacySettings.gpuProfile || 'igpu').toLowerCase();
+  const upscaleEngine = String(legacySettings.upscaleEngine || 'off').toLowerCase();
   const hwDecodeEnabled = appSettings.hardwareVideoDecode !== false;
 
   // Trim idle Chromium background subsystems to cut RAM & background wakeups.
@@ -304,14 +308,20 @@ function configureCommandLine() {
     app.commandLine.appendSwitch('disable-gpu-compositing');
     app.commandLine.appendSwitch('disable-accelerated-video-decode');
   } else {
-    // Differentiate low-power iGPU vs high-performance discrete GPU profiles.
-    if (legacyGpuProfile === 'igpu') {
+    // Vendor-specific GPU adapter preference:
+    // - Intel iGPU ('igpu' / 'intel-igpu') -> low-power iGPU (QuickSync)
+    // - NVIDIA / Intel Arc / AMD / standard -> high-performance discrete GPU
+    // - 'auto' -> let OS/Chromium pick default hardware adapter
+    if (legacyGpuProfile === 'igpu' || legacyGpuProfile === 'intel-igpu') {
       app.commandLine.appendSwitch('force_low_power_gpu');
-    } else if (legacyGpuProfile === 'standard') {
+    } else if (['nvidia', 'intel-arc', 'amd', 'standard'].includes(legacyGpuProfile)) {
       app.commandLine.appendSwitch('force_high_performance_gpu');
-      if (process.platform === 'win32') {
-        app.commandLine.appendSwitch('use-angle', 'd3d11');
-      }
+    }
+
+    // Critical on Windows (including Intel iGPU!): force ANGLE D3D11 so Chromium never falls
+    // back to SwiftShader/WARP and always activates D3D11VideoDecoder for H.264/HEVC/VP9/AV1.
+    if (process.platform === 'win32') {
+      app.commandLine.appendSwitch('use-angle', 'd3d11');
     }
 
     if (appSettings.gpuRasterization) {
@@ -322,13 +332,21 @@ function configureCommandLine() {
     app.commandLine.appendSwitch('ignore-gpu-blocklist');
 
     const enabledFeatures = [];
+    const disabledFeatures = [];
+
     if (hwDecodeEnabled) {
+      app.commandLine.appendSwitch('enable-accelerated-video-decode');
       app.commandLine.appendSwitch('enable-zero-copy');
       // DirectComposition overlays pass decoded video frames straight to DWM overlay planes
-      // without 3D shaders (Windows only).
+      // without 3D shaders (required for zero-copy iGPU decode AND Intel/NVIDIA VSR).
       if (process.platform === 'win32') {
         app.commandLine.appendSwitch('enable-direct-composition-video-overlays');
-        enabledFeatures.push('D3D11VideoDecoder', 'PlatformHEVCDecoderSupport');
+        enabledFeatures.push(
+          'D3D11VideoDecoder',
+          'MediaFoundationVideoDecoder',
+          'PlatformHEVCDecoderSupport',
+          'DirectCompositionUseNV12DecodeSwapChain'
+        );
       } else if (process.platform === 'linux') {
         enabledFeatures.push('VaapiVideoDecoder');
       } else if (process.platform === 'darwin') {
@@ -337,18 +355,38 @@ function configureCommandLine() {
     } else {
       app.commandLine.appendSwitch('disable-accelerated-video-decode');
     }
-    if (enabledFeatures.length > 0) {
-      app.commandLine.appendSwitch('enable-features', enabledFeatures.join(','));
+
+    // Hardware VSR (Intel VSR / NVIDIA RTX VSR) vs WebGL2 FSR control:
+    // - intel-vsr: enable Intel VpSuperResolution on DirectComposition overlay
+    // - nvidia-vsr: enable NVIDIA RTX VpSuperResolution on DirectComposition overlay
+    // - auto + enableUpscale: allow driver VSR for whichever GPU is present
+    // - fsr / off: explicitly disable driver VSR to prevent double-upscaling or 3D spikes
+    const enableIntelVsr = upscaleEngine === 'intel-vsr'
+      || (upscaleEngine === 'auto' && Boolean(legacySettings.enableUpscale) && ['igpu', 'intel-igpu', 'intel-arc', 'auto'].includes(legacyGpuProfile));
+    const enableNvidiaVsr = upscaleEngine === 'nvidia-vsr'
+      || (upscaleEngine === 'auto' && Boolean(legacySettings.enableUpscale) && ['nvidia', 'standard', 'auto'].includes(legacyGpuProfile));
+
+    if (enableIntelVsr) {
+      enabledFeatures.push('IntelVpSuperResolution', 'IntelVideoSuperResolution', 'VpSuperResolution');
+    } else {
+      disabledFeatures.push('IntelVpSuperResolution', 'IntelVideoSuperResolution');
     }
 
-    // Intel VpSuperResolution spikes the iGPU 3D engine; only leave it available when the
-    // FSR-style upscaling path is actually enabled.
-    const upscalingEnabled = Boolean(appSettings.enableFsrUpscaling || legacySettings.enableUpscale);
-    if (!upscalingEnabled) {
-      app.commandLine.appendSwitch(
-        'disable-features',
-        ['IntelVpSuperResolution', 'IntelVideoSuperResolution', 'VpSuperResolution'].join(',')
-      );
+    if (enableNvidiaVsr) {
+      enabledFeatures.push('NvidiaVpSuperResolution', 'VpSuperResolution');
+    } else {
+      disabledFeatures.push('NvidiaVpSuperResolution');
+    }
+
+    if (!enableIntelVsr && !enableNvidiaVsr) {
+      disabledFeatures.push('VpSuperResolution');
+    }
+
+    if (enabledFeatures.length > 0) {
+      app.commandLine.appendSwitch('enable-features', Array.from(new Set(enabledFeatures)).join(','));
+    }
+    if (disabledFeatures.length > 0) {
+      app.commandLine.appendSwitch('disable-features', Array.from(new Set(disabledFeatures)).join(','));
     }
   }
 
@@ -459,12 +497,30 @@ function sendToRenderer(channel, payload) {
 
 function findIcon(relativeCandidates) {
   for (const relativeParts of relativeCandidates) {
-    const candidate = path.join(__dirname, '..', ...relativeParts);
-    try {
-      if (fs.existsSync(candidate)) return candidate;
-    } catch {
-      // keep looking
+    const rawCandidate = path.join(__dirname, '..', ...relativeParts);
+    // Prefer unpacked real filesystem path so Windows LoadImageW / BrowserWindow / Tray can load ICO/PNG.
+    const unpackedCandidate = rawCandidate.replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
+    const pathsToTry = unpackedCandidate !== rawCandidate
+      ? [unpackedCandidate, rawCandidate]
+      : [rawCandidate];
+    for (const candidate of pathsToTry) {
+      try {
+        if (fs.existsSync(candidate)) return candidate;
+      } catch {
+        // keep looking
+      }
     }
+  }
+  return null;
+}
+
+function loadNativeIcon(iconPath) {
+  if (!iconPath) return null;
+  try {
+    const img = nativeImage.createFromPath(iconPath);
+    if (img && !img.isEmpty()) return img;
+  } catch {
+    // fall through
   }
   return null;
 }
@@ -1118,8 +1174,11 @@ function sanitizeLegacyPatch(patch = {}) {
   const clean = {};
   if (!patch || typeof patch !== 'object') return clean;
 
-  if (patch.gpuProfile !== undefined && ['igpu', 'standard', 'software'].includes(patch.gpuProfile)) {
+  if (patch.gpuProfile !== undefined && VALID_GPU_PROFILES.includes(patch.gpuProfile)) {
     clean.gpuProfile = patch.gpuProfile;
+  }
+  if (patch.upscaleEngine !== undefined && VALID_UPSCALE_ENGINES.includes(patch.upscaleEngine)) {
+    clean.upscaleEngine = patch.upscaleEngine;
   }
   if (patch.enableUpscale !== undefined) clean.enableUpscale = Boolean(patch.enableUpscale);
   if (patch.enableBackdropBlur !== undefined) clean.enableBackdropBlur = Boolean(patch.enableBackdropBlur);
@@ -1144,7 +1203,7 @@ function sanitizeLegacyPatch(patch = {}) {
 }
 
 const LEGACY_MANAGED_KEYS = [
-  'gpuProfile', 'enableUpscale', 'enableBackdropBlur', 'mpvProfile', 'uiScale',
+  'gpuProfile', 'upscaleEngine', 'enableUpscale', 'enableBackdropBlur', 'mpvProfile', 'uiScale',
   'bahamutCookie', 'enabledSources', 'enableWebEmbedFallback', 'customEmbedTemplate', 'theme'
 ];
 
@@ -1181,7 +1240,7 @@ function applySettingsPatch(patch) {
   if (tray) updateTrayMenu();
 
   const restartKeys = changed.filter(
-    key => RESTART_REQUIRED_KEYS.includes(key) || key === 'gpuProfile'
+    key => RESTART_REQUIRED_KEYS.includes(key) || key === 'gpuProfile' || key === 'upscaleEngine'
   );
 
   return {
@@ -1216,7 +1275,7 @@ function resetSettings(keys) {
     settings: getSettingsSnapshot(),
     changed: managedReset,
     restartRequired: managedReset.filter(
-      key => RESTART_REQUIRED_KEYS.includes(key) || key === 'gpuProfile'
+      key => RESTART_REQUIRED_KEYS.includes(key) || key === 'gpuProfile' || key === 'upscaleEngine'
     ),
     persisted
   };
@@ -1435,19 +1494,71 @@ ipcMain.handle('desktop:get-auto-launch', () => ({
   enabled: Boolean(appSettings.autoLaunchAtLogin)
 }));
 
-ipcMain.handle('desktop:get-gpu-status', () => {
+ipcMain.handle('desktop:get-gpu-status', async () => {
   try {
     const features = typeof app.getGPUFeatureStatus === 'function' ? app.getGPUFeatureStatus() : {};
+    let gpuInfo = null;
+    try {
+      gpuInfo = typeof app.getGPUInfo === 'function' ? await app.getGPUInfo('complete') : null;
+    } catch {
+      try {
+        gpuInfo = typeof app.getGPUInfo === 'function' ? await app.getGPUInfo('basic') : null;
+      } catch {}
+    }
+
+    const devices = Array.isArray(gpuInfo?.gpuDevice) ? gpuInfo.gpuDevice : [];
+    const activeDev = devices.find(d => d && d.active) || devices[0] || null;
+    const aux = gpuInfo?.auxAttributes || {};
+    const glRenderer = String(aux.glRenderer || '');
+    const vendorId = Number(activeDev?.vendorId || 0);
+    const deviceString = String(activeDev?.deviceString || glRenderer || '');
+
+    let detectedVendor = 'unknown';
+    if (vendorId === 0x10de || /nvidia|geforce|rtx|gtx/i.test(deviceString)) {
+      detectedVendor = 'nvidia';
+    } else if (vendorId === 0x8086 || /intel/i.test(deviceString)) {
+      detectedVendor = /\barc\b|a3[0-9]{2}|a5[0-9]{2}|a7[0-9]{2}|b5[0-9]{2}/i.test(deviceString)
+        ? 'intel-arc'
+        : 'intel-igpu';
+    } else if (vendorId === 0x1002 || /\bamd\b|radeon/i.test(deviceString)) {
+      detectedVendor = 'amd';
+    }
+
+    const supportedVsr = [];
+    if (detectedVendor === 'nvidia' && /rtx/i.test(deviceString)) supportedVsr.push('nvidia-vsr');
+    if (detectedVendor === 'intel-igpu' || detectedVendor === 'intel-arc') supportedVsr.push('intel-vsr');
+
+    const profiles = Array.isArray(aux.videoDecodeAcceleratorSupportedProfiles)
+      ? aux.videoDecodeAcceleratorSupportedProfiles
+      : [];
+    const codecSet = new Set();
+    for (const p of profiles) {
+      const name = String(p?.profile || p || '');
+      if (/h264|avc/i.test(name)) codecSet.add('H.264');
+      if (/hevc|h265/i.test(name)) codecSet.add('HEVC');
+      if (/vp9/i.test(name)) codecSet.add('VP9');
+      if (/av1/i.test(name)) codecSet.add('AV1');
+    }
+
     const decodeRaw = String(features.video_decode || 'unknown');
     const compositingRaw = String(features.gpu_compositing || 'unknown');
     const webgl2Raw = String(features.webgl2 || 'unknown');
-    const hwDecodeActive = /enabled/i.test(decodeRaw) && !/disabled|unavailable/i.test(decodeRaw);
+    const isSwiftShader = /swiftshader|microsoft basic render/i.test(glRenderer);
+    const hwDecodeActive = !isSwiftShader && /enabled/i.test(decodeRaw) && !/disabled|unavailable/i.test(decodeRaw);
+
     return {
       success: true,
       gpuProfile: String(legacySettings.gpuProfile || 'igpu'),
+      upscaleEngine: String(legacySettings.upscaleEngine || 'off'),
       hardwareVideoDecodeSetting: appSettings.hardwareVideoDecode !== false,
       gpuRasterizationSetting: appSettings.gpuRasterization !== false,
+      detectedVendor,
+      detectedGpuName: deviceString || (detectedVendor !== 'unknown' ? detectedVendor.toUpperCase() : 'Unknown GPU'),
+      glRenderer,
+      isSwiftShader,
       hwDecodeActive,
+      hwDecodeCodecs: Array.from(codecSet),
+      supportedVsr,
       features: {
         video_decode: decodeRaw,
         gpu_compositing: compositingRaw,
@@ -1459,7 +1570,9 @@ ipcMain.handle('desktop:get-gpu-status', () => {
     return {
       success: false,
       gpuProfile: String(legacySettings.gpuProfile || 'igpu'),
+      upscaleEngine: String(legacySettings.upscaleEngine || 'off'),
       hwDecodeActive: false,
+      hwDecodeCodecs: [],
       error: err?.message || String(err)
     };
   }
@@ -1562,7 +1675,8 @@ function createWindow(options = {}) {
   if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
 
   const startHidden = Boolean(options.startHidden);
-  const windowIcon = resolveWindowIcon();
+  const windowIconPath = resolveWindowIcon();
+  const windowIcon = loadNativeIcon(windowIconPath) || loadNativeIcon(resolveTrayIcon()) || windowIconPath || undefined;
 
   mainWindow = new BrowserWindow({
     width: 1366,
@@ -1570,7 +1684,7 @@ function createWindow(options = {}) {
     minWidth: 1024,
     minHeight: 650,
     title: 'AniFlix',
-    icon: windowIcon || undefined,
+    icon: windowIcon,
     backgroundColor: '#141414',
     show: false, // Show once ready-to-show to prevent white flash
     // Integrated title bar: web content extends into the title bar area, native window
@@ -1600,6 +1714,9 @@ function createWindow(options = {}) {
 
   const win = mainWindow;
   win.setMenuBarVisibility(false);
+  if (windowIcon && typeof win.setIcon === 'function') {
+    try { win.setIcon(windowIcon); } catch {}
+  }
 
   const targetUrl = getTargetUrl();
   console.log(`Loading AniFlix interface from: ${targetUrl}`);

@@ -1,6 +1,6 @@
 {
   "name": "aniflix",
-  "version": "2.13.2",
+  "version": "2.13.3",
   "type": "module",
   "description": "Netflix-style GUI and Batch Downloader for ani-cli",
   "author": "AniFlix Team<aniflix@gmail.com>",
@@ -25,6 +25,8 @@
     "dev": "concurrently \"npm run dev:server\" \"npm run dev:client\"",
     "desktop:start": "electron electron/main.cjs",
     "desktop:build": "npm run build && electron-builder --publish always",
+    "desktop:build:local": "node scripts/build-electron.mjs",
+    "desktop:pack": "node scripts/build-electron.mjs --dir",
     "docker:deploy": "powershell -ExecutionPolicy Bypass -File ./scripts/deploy-docker.ps1",
     "release": "node scripts/release.mjs",
     "release:patch": "node scripts/release.mjs patch",
@@ -56,7 +58,8 @@
     "asarUnpack": [
       "electron/workers/**/*",
       "shared/**/*",
-      "dist/**/*"
+      "dist/**/*",
+      "build/**/*"
     ],
     "win": {
       "icon": "build/icon.ico",

@@ -5,6 +5,7 @@ import fs from 'fs';
 import os from 'os';
 import { resolveStream } from './streamResolver.js';
 import { findBinary } from './environment.js';
+import { getFfmpegHwArgs } from './gpuProfile.js';
 
 const ytDlpPath = findBinary('yt-dlp', 'yt-dlp');
 const aria2cPath = findBinary('aria2c', 'aria2');
@@ -23,6 +24,7 @@ class DownloadManager {
     // Downloader settings (mirrored from the 63-key app settings by applySettings()).
     this.speedLimitMBps = 0; // 0 = unlimited (yt-dlp --limit-rate)
     this.autoEmbedSubtitles = true; // yt-dlp --embed-subs --write-subs
+    this.gpuProfile = 'auto';
 
     if (!fs.existsSync(this.downloadDir)) {
       fs.mkdirSync(this.downloadDir, { recursive: true });
@@ -85,6 +87,9 @@ class DownloadManager {
 
     if (settings.autoEmbedSubtitles !== undefined) {
       this.autoEmbedSubtitles = Boolean(settings.autoEmbedSubtitles);
+    }
+    if (settings.gpuProfile !== undefined) {
+      this.gpuProfile = String(settings.gpuProfile || 'auto');
     }
 
     // An empty downloadDir means "use the platform default folder".
@@ -225,6 +230,7 @@ class DownloadManager {
 
     // Build optimized yt-dlp arguments for maximum throughput
     const outputPath = path.join(this.downloadDir, `${task.filename}.%(ext)s`);
+    const hwArgs = getFfmpegHwArgs(this.gpuProfile);
     const args = [
       '--no-check-certificates',
       '--no-warnings',
@@ -236,7 +242,7 @@ class DownloadManager {
       '--fragment-retries', '10',
       '--file-access-retries', '5',
       '--socket-timeout', '15',
-      '--downloader-args', 'ffmpeg_i:-hwaccel auto',
+      ...(hwArgs.downloaderArgs ? ['--downloader-args', hwArgs.downloaderArgs] : []),
       // Speed limit (0 = unlimited) mirrors the downloadSpeedLimitMBps app setting.
       ...(this.speedLimitMBps > 0 ? ['--limit-rate', `${this.speedLimitMBps}M`] : []),
       // Subtitle embedding mirrors autoEmbedSubtitlesInDownload.
