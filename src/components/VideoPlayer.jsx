@@ -131,7 +131,7 @@ function preferredSubtitleIndex(list, lang) {
     'en': (s) => /(eng|english|\ben\b)/i.test(s.lang || '')
   }[lang] || ((s) => /(eng|english|\ben\b)/i.test(s.lang || ''));
 
-  const exact = list.findIndex(s => matches(s) && !s.isAi);
+  const exact = list.findIndex(s => matches(s) && !s.isAi && !s.isAutoTranslated);
   if (exact !== -1) return exact;
   const anyLang = list.findIndex(s => matches(s));
   if (anyLang !== -1) return anyLang;
@@ -182,6 +182,10 @@ function isHlsEmbeddedSubtitle(sub) {
   return Boolean(sub?.isEmbedded) && Number.isInteger(sub?.hlsTrackId);
 }
 
+function isNativeEmbeddedSubtitle(sub) {
+  return Boolean(sub?.isEmbedded) && Boolean(sub?.isNativeHls) && Number.isInteger(sub?.nativeTrackId);
+}
+
 export default function VideoPlayer({ 
   anime, 
   episode = 1, 
@@ -207,6 +211,11 @@ export default function VideoPlayer({
   const fileInputRef = useRef(null);
   const subMenuRef = useRef(null);
   const fsrCanvasRef = useRef(null);
+  const previewBubbleRef = useRef(null);
+  const previewArrowRef = useRef(null);
+  const previewTimeLabelRef = useRef(null);
+  const previewPercentLabelRef = useRef(null);
+  const gpuDecodeStatusRef = useRef(null);
   const fsrUpscalerRef = useRef(null);
   const fsrManualOffRef = useRef(false);
   const clickTimerRef = useRef(null);
@@ -215,6 +224,9 @@ export default function VideoPlayer({
   const subtitlesRef = useRef([]);
   const selectedSubIndexRef = useRef(-1);
   const currentLangRef = useRef(currentLang);
+  const trackElementRefs = useRef(new Map());
+  const streamTelemetryRef = useRef({ fragRttMs: 0, fragBwBps: 0, firstFrameLatencyMs: 0, engine: '' });
+  const streamLoadStartRef = useRef(0);
 
   // Settings are read from a ref inside event handlers / HLS callbacks so a slow
   // settings load never restarts playback (and never leaves a stale closure behind).
@@ -410,6 +422,19 @@ export default function VideoPlayer({
   }, [volume]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(true);
+
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const fsEl = document.fullscreenElement || document.webkitFullscreenElement || null;
+      setIsFullscreen(Boolean(fsEl));
+    };
+    document.addEventListener('fullscreenchange', syncFullscreen);
+    document.addEventListener('webkitfullscreenchange', syncFullscreen);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncFullscreen);
+      document.removeEventListener('webkitfullscreenchange', syncFullscreen);
+    };
+  }, []);
 
   // ─── Floating (mini) player ────────────────────────────────────────────────
   // Keeps the stream alive in a draggable picture-in-picture-style window while the
@@ -725,12 +750,18 @@ export default function VideoPlayer({
     const updateStats = () => {
       const video = videoRef.current;
       const hls = hlsRef.current;
+      const effectiveLevel = hls
+        ? (hls.currentLevel >= 0
+            ? hls.currentLevel
+            : (hls.loadLevel >= 0 ? hls.loadLevel : (hls.nextLoadLevel >= 0 ? hls.nextLoadLevel : -1)))
+        : -1;
+      const activeLvl = (hls && hls.levels && effectiveLevel >= 0) ? hls.levels[effectiveLevel] : null;
 
       // Stream native resolution
       const streamRes = (video && video.videoWidth && video.videoHeight)
         ? `${video.videoWidth} × ${video.videoHeight}`
-        : (hls && hls.levels && hls.currentLevel >= 0 && hls.levels[hls.currentLevel])
-        ? `${hls.levels[hls.currentLevel].width || 0} × ${hls.levels[hls.currentLevel].height || 0}`
+        : activeLvl
+        ? `${activeLvl.width || 0} × ${activeLvl.height || 0}`
         : '—';
 
       // Rendered / viewport resolution
@@ -770,10 +801,84 @@ export default function VideoPlayer({
         : `立體聲 (2ch) · ${audioHz}`;
 
       // Video Codec Info
-      const activeLvl = (hls && hls.levels && hls.currentLevel >= 0) ? hls.levels[hls.currentLevel] : null;
-      const videoCodec = activeLvl?.videoCodec 
+      const isMp4Stream = isMp4 || mediaType === MEDIA_KINDS.MP4;
+      const videoCodec = activeLvl?.videoCodec
         ? activeLvl.videoCodec.split('.')[0].toUpperCase() + ` (${activeLvl.videoCodec})`
-        : (activeLvl?.codecSet || 'H.264 / AVC');
+        : (activeLvl?.codecSet || (isMp4Stream ? 'MP4 (H.264 / AVC)' : 'H.264 / AVC'));
+
+      // Live HLS / VOD / Native MP4 Telemetry
+      const telemetry = streamTelemetryRef.current || {};
+      let hlsLevelText = '—';
+      let hlsBandwidthText = '—';
+      let hlsLatencyText = '—';
+
+      if (hls) {
+        const heightTag = activeLvl?.height ? ` · ${activeLvl.height}p` : '';
+        if (hls.currentLevel === -1) {
+          hlsLevelText = effectiveLevel >= 0
+            ? `Auto (Level ${effectiveLevel}${heightTag})`
+            : 'Auto (ABR)';
+        } else {
+          hlsLevelText = `Level ${hls.currentLevel}${heightTag}`;
+        }
+
+        const bwBps = hls.bandwidthEstimate || telemetry.fragBwBps || activeLvl?.bitrate || 0;
+        hlsBandwidthText = bwBps > 0 ? `${Math.round(bwBps / 1000)} kbps` : '測速中…';
+
+        if (Number.isFinite(hls.latency) && hls.latency > 0) {
+          hlsLatencyText = `${hls.latency.toFixed(2)}s`;
+        } else if (telemetry.fragRttMs > 0) {
+          hlsLatencyText = `${(telemetry.fragRttMs / 1000).toFixed(2)}s`;
+        } else if (telemetry.firstFrameLatencyMs > 0) {
+          hlsLatencyText = `${(telemetry.firstFrameLatencyMs / 1000).toFixed(2)}s`;
+        } else {
+          hlsLatencyText = '0.00s';
+        }
+      } else {
+        const engineLabel = telemetry.engine === 'native-hls'
+          ? 'Native HLS'
+          : isMp4Stream
+          ? 'MP4'
+          : 'Native';
+        const sourceTag = resolvedSource || (isMp4Stream ? 'Direct' : 'Stream');
+        hlsLevelText = `${engineLabel} · ${sourceTag}`;
+
+        let matchedEntry = null;
+        try {
+          const entries = typeof performance !== 'undefined' && typeof performance.getEntriesByType === 'function'
+            ? performance.getEntriesByType('resource')
+            : [];
+          const targetHint = streamUrl || rawStreamUrl || '';
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const entry = entries[i];
+            if (!entry?.name) continue;
+            if ((targetHint && entry.name.includes(targetHint)) || entry.name.includes('/api/proxy')) {
+              matchedEntry = entry;
+              break;
+            }
+          }
+        } catch {}
+
+        if (matchedEntry && matchedEntry.transferSize > 0 && matchedEntry.duration > 0) {
+          const kbps = Math.round((matchedEntry.transferSize * 8) / matchedEntry.duration);
+          hlsBandwidthText = kbps > 0 ? `${kbps} kbps` : 'Direct Stream';
+        } else if (typeof navigator !== 'undefined' && navigator.connection?.downlink > 0) {
+          hlsBandwidthText = `~${Math.round(navigator.connection.downlink * 1000)} kbps`;
+        } else {
+          hlsBandwidthText = isMp4Stream ? 'Direct MP4' : 'Native Stream';
+        }
+
+        if (matchedEntry && matchedEntry.responseStart > matchedEntry.requestStart) {
+          const rttMs = matchedEntry.responseStart - matchedEntry.requestStart;
+          hlsLatencyText = `${(rttMs / 1000).toFixed(2)}s`;
+        } else if (matchedEntry && matchedEntry.duration > 0) {
+          hlsLatencyText = `${(matchedEntry.duration / 1000).toFixed(2)}s`;
+        } else if (telemetry.firstFrameLatencyMs > 0) {
+          hlsLatencyText = `${(telemetry.firstFrameLatencyMs / 1000).toFixed(2)}s`;
+        } else {
+          hlsLatencyText = '0.00s';
+        }
+      }
 
       setDebugStats({
         currentTime: video ? video.currentTime.toFixed(2) : '—',
@@ -791,22 +896,33 @@ export default function VideoPlayer({
         videoCodec,
         playbackRate: video ? video.playbackRate : '—',
         volume: video ? (video.muted ? 'MUTED' : `${Math.round(video.volume * 100)}%`) : '—',
-        hlsLevel: hls ? hls.currentLevel : '—',
-        hlsBandwidth: hls ? `${Math.round((hls.bandwidthEstimate || 0) / 1000)} kbps` : '—',
-        hlsLatency: hls ? `${(hls.latency || 0).toFixed(2)}s` : '—',
+        hlsLevel: hlsLevelText,
+        hlsBandwidth: hlsBandwidthText,
+        hlsLatency: hlsLatencyText,
         subtitles: subtitles.length,
         selectedSub: selectedSubIndex === -1 ? 'Off' : subtitles[selectedSubIndex]?.lang || '—',
         streamUrl: rawStreamUrl ? rawStreamUrl.slice(0, 60) + '…' : streamUrl ? streamUrl.slice(0, 60) + '…' : '—',
         gpuProfile: gpuSettings?.gpuProfile || '—',
-        upscale: gpuSettings?.enableUpscale ? 'ON' : 'OFF',
+        hwDecode: gpuDecodeStatusRef.current === true ? 'ON' : gpuDecodeStatusRef.current === false ? 'SW' : 'AUTO',
+        upscale: isFsrActive ? 'ON' : (gpuSettings?.enableUpscale ? 'ON' : 'OFF'),
         audioMode,
         episode,
       });
     };
+    if (gpuDecodeStatusRef.current === null && typeof window !== 'undefined' && window.aniflixDesktop?.desktop?.getGpuStatus) {
+      window.aniflixDesktop.desktop.getGpuStatus()
+        .then((res) => {
+          if (res && typeof res.hwDecodeActive === 'boolean') {
+            gpuDecodeStatusRef.current = res.hwDecodeActive;
+            updateStats();
+          }
+        })
+        .catch(() => {});
+    }
     updateStats();
     debugIntervalRef.current = setInterval(updateStats, 800);
     return () => clearInterval(debugIntervalRef.current);
-  }, [showDebugPanel, subtitles, selectedSubIndex, rawStreamUrl, streamUrl, gpuSettings, audioMode, episode]);
+  }, [showDebugPanel, subtitles, selectedSubIndex, rawStreamUrl, streamUrl, gpuSettings, isFsrActive, audioMode, episode, resolvedSource, mediaType, isMp4]);
 
   // Close context menu on click elsewhere
   useEffect(() => {
@@ -859,12 +975,31 @@ export default function VideoPlayer({
 
   // Helper to ensure any external stream URL routes via backend proxy
   const toPlayableUrl = (url, ref = referer) => {
-    if (!url) return '';
-    if (url.startsWith('/api/proxy')) return url;
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      return `/api/proxy?url=${encodeURIComponent(url)}&referer=${encodeURIComponent(ref || 'https://zokoanime.video/')}`;
+    if (!url || typeof url !== 'string') return '';
+    let trimmed = url.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('//')) {
+      trimmed = `https:${trimmed}`;
     }
-    return url;
+    if (
+      trimmed.startsWith('/api/proxy') ||
+      trimmed.startsWith('/api/subtitles/') ||
+      trimmed.startsWith('/api/downloads/')
+    ) {
+      return trimmed;
+    }
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      try {
+        const parsed = new URL(trimmed, window.location.origin);
+        if (parsed.origin === window.location.origin && /^\/api\/(proxy|subtitles|downloads)\b/i.test(parsed.pathname)) {
+          return `${parsed.pathname}${parsed.search}`;
+        }
+      } catch {}
+    }
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return `/api/proxy?url=${encodeURIComponent(trimmed)}&referer=${encodeURIComponent(ref || 'https://zokoanime.video/')}`;
+    }
+    return trimmed;
   };
 
   // iOS Safari rejects play() if the async stream resolution outlived the opening tap.
@@ -1030,10 +1165,20 @@ export default function VideoPlayer({
             setCustomInputUrl(raw);
             setAudioNotice(streamRes.data.audioNotice || null);
 
-            const remoteSubs = streamRes.data.proxiedSubtitles || (streamRes.data.subtitles || []).map(s => ({
-              ...s,
-              url: toPlayableUrl(s.url, refHeader)
-            }));
+            const rawRemoteSubs = Array.isArray(streamRes.data.subtitles) ? streamRes.data.subtitles : [];
+            const hasProxiedList = Array.isArray(streamRes.data.proxiedSubtitles) && streamRes.data.proxiedSubtitles.length > 0;
+            const normalizeRemoteSub = (s) => {
+              if (!s) return s;
+              const rawUrl = s.proxyUrl || s.url || '';
+              if (!rawUrl) return { ...s, url: '' };
+              const finalUrl = /^\/(?:api|subtitles)\//i.test(rawUrl)
+                ? rawUrl
+                : toPlayableUrl(rawUrl, refHeader);
+              return { ...s, url: finalUrl };
+            };
+            const remoteSubs = hasProxiedList
+              ? streamRes.data.proxiedSubtitles.map(normalizeRemoteSub)
+              : rawRemoteSubs.map(normalizeRemoteSub);
 
             const localSubs = (localSubsRes.success && Array.isArray(localSubsRes.subtitles))
               ? localSubsRes.subtitles
@@ -1050,7 +1195,6 @@ export default function VideoPlayer({
             // upstream URL (streamRes.data.subtitles) over the already-proxied one: the old
             // code wrapped "/api/proxy?..." inside another /api/subtitles/translate URL,
             // which the server could not fetch (relative URL -> HTTP 500 -> no subtitles).
-            const rawRemoteSubs = Array.isArray(streamRes.data.subtitles) ? streamRes.data.subtitles : [];
             const candidatesForTranslation = [
               ...rawRemoteSubs.filter(s => s && s.url),
               ...remoteSubs.filter(s => s && s.url)
@@ -1071,8 +1215,8 @@ export default function VideoPlayer({
               if (!hasTw) aiTracks.push(mkAi('繁體中文 (AI 翻譯)', 'zh-TW'));
               if (!hasCn) aiTracks.push(mkAi('简体中文 (AI 翻译)', 'zh-CN'));
               if (!hasJa) aiTracks.push(mkAi('日本語 (AI 翻訳)', 'ja'));
-              // Keep tracks that actually have a URL; embedded-only tracks ("") are labels.
-              combinedSubs = [...localSubs, ...aiTracks, ...remoteSubs.filter(s => s.url)];
+              // Preserve valid embedded label entries alongside URL tracks.
+              combinedSubs = [...localSubs, ...aiTracks, ...remoteSubs.filter(s => s && (s.url || s.isEmbedded))];
               // De-duplicate by language label so the menu is not flooded.
               const seenLabels = new Set();
               combinedSubs = combinedSubs.filter(s => {
@@ -1272,6 +1416,10 @@ export default function VideoPlayer({
     const video = videoRef.current;
     if (!video) return;
     setDuration(video.duration || 0);
+    if (streamLoadStartRef.current > 0 && streamTelemetryRef.current.firstFrameLatencyMs === 0) {
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      streamTelemetryRef.current.firstFrameLatencyMs = Math.max(0, now - streamLoadStartRef.current);
+    }
 
     // defaultPlaybackSpeed applies per episode (a manual change during playback
     // still wins until the next episode loads).
@@ -1517,6 +1665,51 @@ export default function VideoPlayer({
     if (mergedIndex >= 0) setSelectedSubIndex(mergedIndex);
   }, []);
 
+  // Native HLS (iOS Safari) announces in-manifest subtitle tracks on video.textTracks
+  // without hls.js. Collect any non-<track> subtitle/caption TextTracks and merge them.
+  const mergeNativeHlsEmbeddedTracks = useCallback((videoEl) => {
+    if (!videoEl || !videoEl.textTracks || hlsRef.current) return;
+    const domTracks = new Set();
+    trackElementRefs.current?.forEach?.((el) => {
+      if (el?.track) domTracks.add(el.track);
+    });
+    const embedded = [];
+    for (let i = 0; i < videoEl.textTracks.length; i++) {
+      const track = videoEl.textTracks[i];
+      if (!track || domTracks.has(track)) continue;
+      if (track.kind !== 'subtitles' && track.kind !== 'captions') continue;
+      embedded.push({
+        isEmbedded: true,
+        isNativeHls: true,
+        nativeTrackId: i,
+        lang: track.label || track.language || `內嵌字幕 ${embedded.length + 1}`,
+        label: track.label || track.language || '',
+        hlsLang: track.language || '',
+        url: ''
+      });
+    }
+    if (embedded.length === 0) return;
+
+    const external = (subtitlesRef.current || []).filter(sub => !isNativeEmbeddedSubtitle(sub));
+    const merged = [...external, ...embedded];
+    subtitlesRef.current = merged;
+    setSubtitles(merged);
+
+    if (selectedSubIndexRef.current !== -1) return;
+    const preferredLang = String(appSettingsRef.current?.defaultSubtitleLang || currentLangRef.current || 'zh-TW');
+    if (preferredLang === 'off') return;
+    const matchesLang = (label) => {
+      if (preferredLang === 'zh-TW') return isTradZh(label);
+      if (preferredLang === 'zh-CN') return isSimpZh(label);
+      if (preferredLang === 'ja') return isJapanese(label);
+      return /(eng|english|\ben\b)/i.test(label);
+    };
+    const match = embedded.find(track => matchesLang(`${track.lang} ${track.label}`));
+    if (!match) return;
+    const mergedIndex = merged.indexOf(match);
+    if (mergedIndex >= 0) setSelectedSubIndex(mergedIndex);
+  }, []);
+
   // defaultQuality caps ABR instead of hard-locking a level, so adaptive switching
   // still works *below* the user's preferred ceiling.
   const applyDefaultQualityCap = useCallback((hlsInstance, levels) => {
@@ -1591,10 +1784,38 @@ export default function VideoPlayer({
       nativeHls: nativeHlsSupported
     });
 
+    streamLoadStartRef.current = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    streamTelemetryRef.current = {
+      fragRttMs: 0,
+      fragBwBps: 0,
+      firstFrameLatencyMs: 0,
+      engine
+    };
+
+    // Imperatively enforce inline playback & CORS before attaching stream source (R8 iOS Safari).
+    video.playsInline = true;
+    try {
+      video.crossOrigin = 'anonymous';
+      video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
+      video.setAttribute('x5-playsinline', 'true');
+    } catch {}
+
+    let cleanupNativeHlsTrackListeners = null;
+
     if (engine === 'native' || engine === 'native-hls') {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
+      }
+      if (engine === 'native-hls') {
+        const onNativeTrackUpdate = () => mergeNativeHlsEmbeddedTracks(video);
+        video.addEventListener('loadedmetadata', onNativeTrackUpdate);
+        video.textTracks?.addEventListener?.('addtrack', onNativeTrackUpdate);
+        cleanupNativeHlsTrackListeners = () => {
+          video.removeEventListener('loadedmetadata', onNativeTrackUpdate);
+          video.textTracks?.removeEventListener?.('addtrack', onNativeTrackUpdate);
+        };
       }
       video.src = playable;
       setIsBuffering(false);
@@ -1694,7 +1915,19 @@ export default function VideoPlayer({
           setIsBuffering(false);
         }
       });
-      hls.on(Hls.Events.FRAG_LOADED, () => {
+      hls.on(Hls.Events.FRAG_LOADED, (event, data) => {
+        const stats = data?.frag?.stats;
+        if (stats) {
+          const loading = stats.loading;
+          const rttMs = loading && Number.isFinite(loading.end) && Number.isFinite(loading.start)
+            ? Math.max(0, loading.end - loading.start)
+            : 0;
+          const segBwBps = (stats.loaded > 0 && rttMs > 0)
+            ? (stats.loaded * 8 * 1000) / rttMs
+            : (Number(stats.bwEstimate) || 0);
+          if (rttMs > 0) streamTelemetryRef.current.fragRttMs = rttMs;
+          if (segBwBps > 0) streamTelemetryRef.current.fragBwBps = segBwBps;
+        }
         updateBufferProgress();
       });
       hls.on(Hls.Events.FRAG_LOAD_PROGRESS, (event, data) => {
@@ -1753,6 +1986,7 @@ export default function VideoPlayer({
     }
 
     return () => {
+      if (cleanupNativeHlsTrackListeners) cleanupNativeHlsTrackListeners();
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -1880,13 +2114,12 @@ export default function VideoPlayer({
   );
 
   const selectedSubtitle = selectedSubIndex >= 0 ? subtitles[selectedSubIndex] : null;
-  const selectedEmbeddedSubtitle = isHlsEmbeddedSubtitle(selectedSubtitle);
+  const selectedEmbeddedSubtitle = isHlsEmbeddedSubtitle(selectedSubtitle) || isNativeEmbeddedSubtitle(selectedSubtitle);
 
   // Synchronize the selected subtitle track.
   //   * embedded (hls.js) track -> hls.subtitleTrack + subtitleDisplay = false
-  //   * external / local <track> -> mode "hidden" + SubtitleOverlay (styled cue text),
-  //     falling back to the native "showing" renderer when cues are not readable
-  //     (CORS / unsupported payload) after ~1.5 s.
+  //   * native-hls / external / local <track> -> mode "hidden" + SubtitleOverlay (styled cue text)
+  //   * While FSR is active, NEVER revert to 'native' because the <video> sits behind the opaque FSR <canvas>.
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !video.textTracks) return;
@@ -1896,40 +2129,63 @@ export default function VideoPlayer({
     if (isHlsEmbeddedSubtitle(selected)) {
       if (hls) {
         try {
-          // hls.js still creates a TextTrack for the embedded track; with
-          // subtitleDisplay=false it stays in "hidden" mode, so SubtitleOverlay can
-          // paint the cues with the user's styling instead of the UA default.
           hls.subtitleDisplay = false;
           if (typeof selected.hlsTrackId === 'number') hls.subtitleTrack = selected.hlsTrackId;
         } catch {}
       }
       setSubtitleRenderMode('overlay');
 
-      // If hls.js never exposes parseable cues, fall back to its native renderer.
+      if (isFsrActive) {
+        return;
+      }
+
+      // If hls.js never exposes parseable cues when FSR is OFF, fall back to its native renderer,
+      // and recover back to 'overlay' as soon as cues arrive.
       let cancelled = false;
-      const timer = setTimeout(() => {
-        if (cancelled) return;
-        let hasCues = false;
+      const hasEmbeddedCues = () => {
         for (let i = 0; i < video.textTracks.length; i++) {
           const track = video.textTracks[i];
           if (track && track.kind !== 'metadata' && track.cues && track.cues.length > 0) {
-            hasCues = true;
-            break;
+            return true;
           }
         }
-        if (!hasCues && hls) {
+        return false;
+      };
+      const recoverOverlay = () => {
+        if (cancelled) return;
+        if (hasEmbeddedCues()) {
+          if (hls) {
+            try { hls.subtitleDisplay = false; } catch {}
+          }
+          setSubtitleRenderMode('overlay');
+        }
+      };
+      const timer = setTimeout(() => {
+        if (cancelled) return;
+        if (!hasEmbeddedCues() && hls) {
           try { hls.subtitleDisplay = true; } catch {}
           setSubtitleRenderMode('native');
         }
       }, 1500);
 
+      video.textTracks.addEventListener?.('addtrack', recoverOverlay);
+      const trackCleanups = [];
+      for (let i = 0; i < video.textTracks.length; i++) {
+        const t = video.textTracks[i];
+        if (!t || t.kind === 'metadata') continue;
+        t.addEventListener?.('cuechange', recoverOverlay);
+        trackCleanups.push(() => t.removeEventListener?.('cuechange', recoverOverlay));
+      }
+
       return () => {
         cancelled = true;
         clearTimeout(timer);
+        video.textTracks.removeEventListener?.('addtrack', recoverOverlay);
+        trackCleanups.forEach(fn => fn());
       };
     }
 
-    // External track selected: stop hls.js from rendering an embedded track on top.
+    // External or native-hls track selected: stop hls.js from rendering an embedded track on top.
     if (hls) {
       try { hls.subtitleDisplay = true; } catch {}
       if (typeof hls.subtitleTrack === 'number' && hls.subtitleTrack !== -1) {
@@ -1937,10 +2193,30 @@ export default function VideoPlayer({
       }
     }
 
-    const targetTrackIndex = selected ? playableSubtitles.indexOf(selected) : -1;
-    if (targetTrackIndex < 0) {
+    const nativeSelected = isNativeEmbeddedSubtitle(selected);
+    const targetTrackEl = selected && !nativeSelected ? trackElementRefs.current.get(selected) : null;
+    const targetLabel = String(selected?.lang || selected?.label || '').trim();
+
+    const resolveTargetTrack = () => {
+      if (!selected) return null;
+      if (nativeSelected) {
+        return video.textTracks[selected.nativeTrackId] || null;
+      }
+      if (targetTrackEl?.track) return targetTrackEl.track;
+      if (targetLabel) {
+        for (let i = 0; i < video.textTracks.length; i++) {
+          const t = video.textTracks[i];
+          if (t && t.kind !== 'metadata' && t.label === targetLabel) return t;
+        }
+      }
+      return null;
+    };
+
+    const hasSelectableExternal = Boolean(selected && !nativeSelected && playableSubtitles.includes(selected));
+    if (!selected || (!nativeSelected && !hasSelectableExternal)) {
       for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = 'disabled';
+        const t = video.textTracks[i];
+        if (t && t.kind !== 'metadata') t.mode = 'disabled';
       }
       setSubtitleRenderMode('native');
       return;
@@ -1949,35 +2225,71 @@ export default function VideoPlayer({
     const cuesAccessible = (track) => Boolean(track && track.cues && track.cues.length > 0);
 
     const syncTracks = (mode) => {
+      const targetTrack = resolveTargetTrack();
       for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i].mode = (i === targetTrackIndex) ? mode : 'disabled';
+        const t = video.textTracks[i];
+        if (!t || t.kind === 'metadata') continue;
+        const isMatch = targetTrack
+          ? t === targetTrack
+          : (Boolean(targetLabel) && t.label === targetLabel);
+        t.mode = isMatch ? mode : 'disabled';
       }
+      return targetTrack;
     };
 
     let cancelled = false;
     let fallbackTimer = null;
 
-    syncTracks('hidden');
+    const initialTrack = syncTracks('hidden');
     setSubtitleRenderMode('overlay');
 
-    const track = video.textTracks[targetTrackIndex];
+    // With FSR active, SubtitleOverlay owns cue rendering unconditionally (direct VTT fetch
+    // fallback covers empty/slow/iOS TextTrack.cues). Never switch to 'native'.
+    if (isFsrActive) {
+      const onTrackReady = () => {
+        if (!cancelled) syncTracks('hidden');
+      };
+      initialTrack?.addEventListener?.('load', onTrackReady);
+      video.textTracks.addEventListener?.('addtrack', onTrackReady);
+      return () => {
+        cancelled = true;
+        initialTrack?.removeEventListener?.('load', onTrackReady);
+        video.textTracks.removeEventListener?.('addtrack', onTrackReady);
+      };
+    }
+
     const checkAccess = () => {
       if (cancelled) return;
-      if (cuesAccessible(video.textTracks[targetTrackIndex])) return;
+      const track = syncTracks('hidden') || resolveTargetTrack();
+      if (cuesAccessible(track)) {
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
+        }
+        syncTracks('hidden');
+        setSubtitleRenderMode('overlay');
+        return;
+      }
+      // Do not prematurely fall back while <track> is still loading (readyState === 1).
+      if (targetTrackEl && targetTrackEl.readyState === 1) return;
       if (fallbackTimer) return;
       fallbackTimer = setTimeout(() => {
         fallbackTimer = null;
         if (cancelled) return;
-        if (!cuesAccessible(video.textTracks[targetTrackIndex])) {
-          // Cue list never became readable: let the browser render them natively.
+        const latestTrack = resolveTargetTrack();
+        if (targetTrackEl && targetTrackEl.readyState === 1) return;
+        if (!cuesAccessible(latestTrack) && !selected?.url) {
           syncTracks('showing');
           setSubtitleRenderMode('native');
         }
       }, 1500);
     };
 
-    const onTrackLoad = () => checkAccess();
-    track?.addEventListener?.('load', onTrackLoad);
+    const onTrackCueOrLoad = () => checkAccess();
+    initialTrack?.addEventListener?.('load', onTrackCueOrLoad);
+    initialTrack?.addEventListener?.('cuechange', onTrackCueOrLoad);
+    targetTrackEl?.addEventListener?.('load', onTrackCueOrLoad);
+    video.textTracks.addEventListener?.('addtrack', onTrackCueOrLoad);
     checkAccess();
     const retryTimer = setTimeout(checkAccess, 400);
 
@@ -1985,9 +2297,12 @@ export default function VideoPlayer({
       cancelled = true;
       if (fallbackTimer) clearTimeout(fallbackTimer);
       clearTimeout(retryTimer);
-      track?.removeEventListener?.('load', onTrackLoad);
+      initialTrack?.removeEventListener?.('load', onTrackCueOrLoad);
+      initialTrack?.removeEventListener?.('cuechange', onTrackCueOrLoad);
+      targetTrackEl?.removeEventListener?.('load', onTrackCueOrLoad);
+      video.textTracks.removeEventListener?.('addtrack', onTrackCueOrLoad);
     };
-  }, [selectedSubIndex, subtitles, playableSubtitles]);
+  }, [selectedSubIndex, subtitles, playableSubtitles, isFsrActive, autoConvertSubtitleMode]);
 
   // Switching the UI language (or the defaultSubtitleLang setting) re-picks the matching
   // track instantly — the stream itself must NOT be re-resolved (that used to restart
@@ -2502,13 +2817,35 @@ export default function VideoPlayer({
   const updateScrubberHover = (clientX) => {
     if (!seekbarRef.current || !duration) return;
     const rect = seekbarRef.current.getBoundingClientRect();
-    const clampedX = Math.max(0, Math.min(clientX - rect.left, rect.width));
-    const percent = (clampedX / rect.width) * 100;
-    const targetTime = (clampedX / rect.width) * duration;
+    const seekbarWidth = rect.width || 300;
+    const clampedX = Math.max(0, Math.min(clientX - rect.left, seekbarWidth));
+    const percent = (clampedX / seekbarWidth) * 100;
+    const targetTime = (clampedX / seekbarWidth) * duration;
 
-    setHoverPercent(percent);
-    setHoverPixelX(clampedX);
-    setHoverTime(targetTime);
+    // Update preview bubble position & labels directly via DOM refs for 0ms cursor tracking
+    // without re-rendering the entire VideoPlayer component on every mousemove pixel.
+    const bubbleHalfWidth = screenInfo.isMobile ? 64 : 88;
+    const clampedBubbleX = Math.max(bubbleHalfWidth, Math.min(clampedX, seekbarWidth - bubbleHalfWidth));
+    const arrowOffset = Math.max(-bubbleHalfWidth + 14, Math.min(clampedX - clampedBubbleX, bubbleHalfWidth - 14));
+    if (previewBubbleRef.current) {
+      previewBubbleRef.current.style.transform = `translate3d(${clampedBubbleX}px, 0, 0) translateX(-50%)`;
+    }
+    if (previewArrowRef.current) {
+      previewArrowRef.current.style.transform = `translateX(${arrowOffset}px) rotate(45deg)`;
+    }
+    if (previewTimeLabelRef.current) {
+      previewTimeLabelRef.current.textContent = formatTime(targetTime);
+    }
+    if (previewPercentLabelRef.current) {
+      previewPercentLabelRef.current.textContent = `${Math.round(percent)}%`;
+    }
+
+    // Only trigger a React state transition when first showing the bubble (avoid 60-120Hz re-renders).
+    if (hoverTime === null) {
+      setHoverPercent(percent);
+      setHoverPixelX(clampedX);
+      setHoverTime(targetTime);
+    }
 
     // Throttle preview thumbnail seeking to ~75ms to avoid decoding thrash
     const now = Date.now();
@@ -2977,15 +3314,28 @@ export default function VideoPlayer({
         return;
       }
 
-      // fsrAutoEnableBelow1080p: automatically upscale sub-1080p sources.
-      const autoEnable = fsrAutoEnableSetting && sourceHeight < 1080;
+      // fsrAutoEnableBelow1080p: automatically upscale sub-1080p sources, except when user chose
+      // iGPU power-saving mode without explicitly turning FSR on (keeps 0% 3D shader overhead).
+      const isIgpuPowerSave = (gpuSettings?.gpuProfile || 'igpu') === 'igpu';
+      const autoEnable = fsrAutoEnableSetting && !isIgpuPowerSave && sourceHeight < 1080;
       const requested = !fsrManualOffRef.current && (fsrSettingEnabled || autoEnable);
       // Never upscale something that already resolves at the display's device pixel height.
       const belowVisibleResolution = sourceHeight < visibleHeight * dpr * 0.95;
       const shouldRun = requested && belowVisibleResolution && video.readyState >= 2;
 
       if (shouldRun && !upscaler) {
-        const created = createFsrUpscaler({ canvas, video, sharpness: fsrSharpnessValue });
+        const created = createFsrUpscaler({
+          canvas,
+          video,
+          sharpness: fsrSharpnessValue,
+          gpuProfile: gpuSettings?.gpuProfile || 'igpu',
+          onUnsupported: () => {
+            if (disposed || upscaler !== created) return;
+            teardown('unsupported');
+            setFsrBackend('none');
+            setFsrNotice('此裝置不支援 WebGL2/Canvas 升頻，已保持原生播放。');
+          }
+        });
         if (!created || !created.isSupported) {
           try { created?.dispose?.(); } catch {}
           setFsrBackend('none');
@@ -3149,54 +3499,6 @@ export default function VideoPlayer({
                   <span>在 YouTube 開啟</span>
                 </a>
               )}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setShowSourceMenu(!showSourceMenu)}
-                  className="flex items-center gap-1 text-[11px] font-bold px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl border border-zinc-700 cursor-pointer transition-colors"
-                >
-                  <Radio className="w-3.5 h-3.5 text-amber-400" />
-                  <span>切換線路</span>
-                  <ChevronDown className="w-3 h-3 text-zinc-400" />
-                </button>
-                {showSourceMenu && (
-                  <div className="absolute right-0 top-full mt-2 w-48 bg-[#1f1f1f] border border-zinc-700 rounded-xl shadow-2xl overflow-hidden z-50 py-1 backdrop-blur-xl animate-in fade-in zoom-in-95">
-                    <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-zinc-400 border-b border-zinc-800 flex items-center justify-between">
-                      <span>選擇播放線路</span>
-                    </div>
-                    {((availableSources.length > 0
-                      ? availableSources.map(s => ({ id: s.id, label: s.name, badge: s.badge }))
-                      : [
-                          { id: 'auto', label: '自動線路 (推薦)', badge: 'Auto' },
-                          { id: 'anime1', label: 'Anime1.me (1080p MP4)', badge: '繁中' },
-                          { id: '5dm', label: '5dm.dev (五彈幕 / 多線路)', badge: '繁中' },
-                          { id: 'bahamut', label: '巴哈姆特動畫瘋 (台灣 HLS)', badge: '動畫瘋' },
-                          { id: 'hianime', label: 'HiAnime (國際 HLS)', badge: '多語' },
-                          { id: 'allanime', label: 'Miruro (ani-cli 引擎)', badge: 'ani-cli' },
-                          { id: 'gogoanime', label: 'Gogoanime (HD 雙語 / HLS)', badge: '極速' },
-                          { id: 'framextv', label: 'FramexTV (HD 內嵌)', badge: '備用' },
-                          { id: 'webembed', label: '備用網頁內嵌播放器 (Web Embed)', badge: '網頁' },
-                          ...(hasYouTubeSeries ? [{ id: 'youtube', label: 'YouTube (正版系列影集)', badge: 'YouTube' }] : [])
-                        ]
-                    ).filter(s => s.id !== 'youtube' || hasYouTubeSeries)).map(s => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        onClick={() => {
-                          setActiveSource(s.id);
-                          setShowSourceMenu(false);
-                        }}
-                        className={`w-full text-left px-3 py-1.5 text-xs flex items-center justify-between cursor-pointer transition-colors ${
-                          activeSource === s.id ? 'bg-[#E50914]/20 text-[#E50914] font-bold' : 'text-zinc-300 hover:bg-zinc-800'
-                        }`}
-                      >
-                        <span className="truncate">{s.label}</span>
-                        {s.badge && <span className="text-[9px] px-1 py-0.5 bg-zinc-800 text-zinc-400 rounded border border-zinc-700">{s.badge}</span>}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
             </div>
           </div>
           <iframe
@@ -3213,9 +3515,11 @@ export default function VideoPlayer({
             ref={videoRef}
             crossOrigin="anonymous"
             playsInline
+            webkit-playsinline=""
+            x5-playsinline="true"
             preload="auto"
             disableRemotePlayback
-            className={`w-full h-full ${videoFit === 'cover' ? 'object-cover' : videoFit === 'fill' ? 'object-fill' : 'object-contain'} cursor-pointer [transform:translateZ(0)] transition-opacity duration-150 ${isFsrActive ? 'opacity-0' : 'opacity-100'}`}
+            className={`relative z-0 w-full h-full ${videoFit === 'cover' ? 'object-cover' : videoFit === 'fill' ? 'object-fill' : 'object-contain'} cursor-pointer [transform:translateZ(0)] transition-opacity duration-150 ${isFsrActive ? 'opacity-[0.002]' : 'opacity-100'}`}
             onClick={handleVideoClick}
             onDoubleClick={handleVideoDoubleClick}
             onTimeUpdate={handleTimeUpdate}
@@ -3278,6 +3582,10 @@ export default function VideoPlayer({
               return (
                 <track
                   key={`${idx}_${sub.url}`}
+                  ref={(el) => {
+                    if (el) trackElementRefs.current.set(sub, el);
+                    else trackElementRefs.current.delete(sub);
+                  }}
                   kind="subtitles"
                   label={trackLabel}
                   src={withSubtitleScriptConversion(sub.url, autoConvertSubtitleMode)}
@@ -3297,21 +3605,28 @@ export default function VideoPlayer({
             })}
           </video>
 
-          {/* FSR output surface: sits above the (opacity-0) video, below the overlays. */}
+          {/* FSR output surface: sits above the near-transparent video, strictly below SubtitleOverlay (z-20). */}
           <canvas
             ref={fsrCanvasRef}
             aria-hidden="true"
-            className={`absolute inset-0 w-full h-full object-contain pointer-events-none bg-black transition-opacity duration-150 ${isFsrActive ? 'opacity-100' : 'opacity-0'}`}
+            className={`absolute inset-0 z-[1] w-full h-full ${videoFit === 'cover' ? 'object-cover' : videoFit === 'fill' ? 'object-fill' : 'object-contain'} pointer-events-none bg-black transition-opacity duration-150 ${isFsrActive ? 'opacity-100' : 'opacity-0'}`}
           />
 
           {/* Styled cue text (also used while FSR hides the native video element). */}
           <SubtitleOverlay
             videoRef={videoRef}
-            active={subtitleRenderMode === 'overlay'}
+            active={subtitleRenderMode === 'overlay' && selectedSubIndex >= 0}
             textColor={subtitleTextColor}
             fontSize={effectiveSubtitleFontSize}
             bgOpacity={subtitleBgOpacityValue}
             syncOffsetMs={effectiveSubtitleSyncMs}
+            selectedTrackLabel={selectedSubtitle?.lang || selectedSubtitle?.label || ''}
+            selectedSubtitleUrl={
+              selectedSubtitle?.url && !selectedSubtitle?.isEmbedded
+                ? withSubtitleScriptConversion(selectedSubtitle.url, autoConvertSubtitleMode)
+                : ''
+            }
+            selectedIsEmbedded={Boolean(selectedSubtitle?.isEmbedded)}
             bottomClassName={isFsrActive ? 'bottom-24' : 'bottom-20'}
           />
 
@@ -3498,11 +3813,11 @@ export default function VideoPlayer({
               '🎥 視訊編碼': debugStats.videoCodec,
               '🔊 音量': debugStats.volume,
               '⏩ 速率': `×${debugStats.playbackRate}`,
-              '📡 HLS層': `Level ${debugStats.hlsLevel}`,
+              '📡 HLS層': debugStats.hlsLevel || '—',
               '📶 頻寬': debugStats.hlsBandwidth,
               '⏳ 延遲': debugStats.hlsLatency,
               '💬 字幕': `${debugStats.subtitles} tracks | ${debugStats.selectedSub}`,
-              '🎮 GPU': `${debugStats.gpuProfile} · 升頻:${debugStats.upscale}`,
+              '🎮 GPU': `${debugStats.gpuProfile} · 硬解:${debugStats.hwDecode} · FSR:${debugStats.upscale}`,
               '📺 集數': `Ep ${debugStats.episode}`,
               '🔗 串流': debugStats.streamUrl,
             }).map(([k, v]) => (
@@ -4372,11 +4687,16 @@ export default function VideoPlayer({
 
       {/* Netflix Controls Overlay (hidden while floating — a compact bar takes over) */}
       <div className={`${
-        isMini ? 'hidden' : 'absolute inset-0 flex flex-col justify-between transition-opacity duration-300 pb-[env(safe-area-inset-bottom)]'
+        isMini ? 'hidden' : 'absolute inset-0 z-30 flex flex-col justify-between transition-opacity duration-300 pb-[env(safe-area-inset-bottom)]'
       } ${
-        showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        isEmbedSource
+          ? 'opacity-100 pointer-events-none'
+          : showControls
+          ? 'opacity-100'
+          : 'opacity-0 pointer-events-none'
       }`}>
         {/* Top Header Bar */}
+        {!isEmbedSource && (
         <div 
           style={{
             paddingTop: 'max(0.75rem, env(safe-area-inset-top, 12px))',
@@ -4445,7 +4765,7 @@ export default function VideoPlayer({
                     <span>•</span>
                     <span className="text-emerald-400 font-mono text-[10px] sm:text-[11px] flex items-center gap-1">
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                      HLS
+                      {isMp4 || mediaType === MEDIA_KINDS.MP4 ? 'MP4' : 'HLS'}
                     </span>
                   </>
                 )}
@@ -4545,6 +4865,7 @@ export default function VideoPlayer({
             )}
           </div>
         </div>
+        )}
 
         {/* Audio Mode Notice Banner */}
         {audioNotice && (
@@ -4566,7 +4887,11 @@ export default function VideoPlayer({
         )}
 
         {/* Center Clickable Trigger */}
-        <button type="button" aria-label={isPlaying ? (t("pause") || "暫停") : (t("play") || "播放")} className="flex-1 w-full h-full flex items-center justify-center cursor-pointer bg-transparent border-0 p-0 focus:outline-none" onClick={togglePlay} />
+        {!isEmbedSource ? (
+          <button type="button" aria-label={isPlaying ? (t("pause") || "暫停") : (t("play") || "播放")} className="flex-1 w-full h-full flex items-center justify-center cursor-pointer bg-transparent border-0 p-0 focus:outline-none" onClick={togglePlay} />
+        ) : (
+          <div className="flex-1 pointer-events-none" />
+        )}
 
         {/* Bottom Control Bar */}
         <div 
@@ -4575,9 +4900,12 @@ export default function VideoPlayer({
             paddingLeft: 'max(0.75rem, env(safe-area-inset-left, 12px))',
             paddingRight: 'max(0.75rem, env(safe-area-inset-right, 12px))'
           }}
-          className="p-2 sm:p-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent"
+          className={isEmbedSource
+            ? 'p-2 sm:p-4 pointer-events-none'
+            : 'p-2 sm:p-6 bg-gradient-to-t from-black/95 via-black/60 to-transparent'}
         >
           {/* Interactive Custom Seekbar with Buffer & Live Thumbnail Tooltip */}
+          {!isEmbedSource && (
           <div className="relative mb-2 sm:mb-3 flex items-center gap-2 sm:gap-3 select-none">
             <span className="text-[11px] sm:text-xs text-zinc-300 font-mono w-10 sm:w-12 text-right shrink-0">
               {formatTime(currentTime)}
@@ -4601,15 +4929,16 @@ export default function VideoPlayer({
                 const arrowOffset = Math.max(-bubbleHalfWidth + 14, Math.min(hoverPixelX - clampedBubbleX, bubbleHalfWidth - 14));
 
                 return (
-                  <div 
-                    style={{ 
-                      left: `${clampedBubbleX}px`,
-                      transform: 'translateX(-50%)'
+                  <div
+                    ref={previewBubbleRef}
+                    style={{
+                      left: 0,
+                      transform: `translate3d(${clampedBubbleX}px, 0, 0) translateX(-50%)`
                     }}
-                    className={`absolute bottom-14 sm:bottom-11 z-50 pointer-events-none flex flex-col items-center transition-all duration-150 ${
+                    className={`absolute bottom-14 sm:bottom-11 z-50 pointer-events-none flex flex-col items-center transition-opacity duration-100 will-change-transform ${
                       (isHoveringSeekbar || isScrubbing) && hoverTime !== null
-                        ? 'opacity-100 scale-100 visible'
-                        : 'opacity-0 scale-95 invisible'
+                        ? 'opacity-100 visible'
+                        : 'opacity-0 invisible'
                     }`}
                   >
                     <div className="bg-[#121216]/95 border border-zinc-700/80 rounded-2xl shadow-2xl p-1.5 backdrop-blur-xl flex flex-col items-center ring-1 ring-white/10">
@@ -4630,7 +4959,7 @@ export default function VideoPlayer({
                           ref={previewVideoRef}
                           muted
                           playsInline
-                          preload="auto"
+                          preload="metadata"
                           className={`w-full h-full object-contain bg-black relative z-10 transition-opacity duration-150 ${
                             previewReady ? 'opacity-100' : 'opacity-0'
                           }`}
@@ -4646,23 +4975,30 @@ export default function VideoPlayer({
                           </div>
                         )}
                         <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/20 pointer-events-none z-20" />
-                        <span className="absolute bottom-1 right-1.5 text-[9px] font-mono font-bold bg-black/80 px-1.5 py-0.5 rounded text-zinc-200 z-30 shadow">
+                        <span
+                          ref={previewPercentLabelRef}
+                          className="absolute bottom-1 right-1.5 text-[9px] font-mono font-bold bg-black/80 px-1.5 py-0.5 rounded text-zinc-200 z-30 shadow"
+                        >
                           {Math.round(hoverPercent)}%
                         </span>
                       </div>
 
                       {/* Timestamp Tooltip */}
-                      <div className="mt-1.5 px-2 py-0.5 rounded-md bg-zinc-800/90 text-white font-mono text-[11px] font-bold">
+                      <div
+                        ref={previewTimeLabelRef}
+                        className="mt-1.5 px-2 py-0.5 rounded-md bg-zinc-800/90 text-white font-mono text-[11px] font-bold"
+                      >
                         {formatTime(hoverTime || 0)}
                       </div>
                     </div>
 
                     {/* Downward Arrow pointing towards scrub pointer */}
-                    <div 
+                    <div
+                      ref={previewArrowRef}
                       style={{
                         transform: `translateX(${arrowOffset}px) rotate(45deg)`
                       }}
-                      className="w-2.5 h-2.5 bg-[#121216] border-r border-b border-zinc-700 -mt-1.5" 
+                      className="w-2.5 h-2.5 bg-[#121216] border-r border-b border-zinc-700 -mt-1.5"
                     />
                   </div>
                 );
@@ -4702,10 +5038,14 @@ export default function VideoPlayer({
               )}
             </span>
           </div>
+          )}
 
           {/* Action Row: on phones the right-side controls wrap instead of overflowing. */}
-          <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+          <div className={isEmbedSource
+            ? 'flex items-center justify-center'
+            : 'flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between sm:gap-2'}>
             {/* Left Playback Controls */}
+            {!isEmbedSource && (
             <div className="flex items-center gap-1 sm:gap-3">
               <button
                 onClick={togglePlay}
@@ -4759,9 +5099,12 @@ export default function VideoPlayer({
                 />
               </div>
             </div>
+            )}
 
-            {/* Right Action Controls */}
-            <div className="flex flex-wrap items-center justify-end gap-1 sm:gap-2.5 relative min-w-0">
+            {/* Right Action Controls (compact centered pill in embed mode) */}
+            <div className={isEmbedSource
+              ? 'flex flex-wrap items-center justify-center gap-1.5 sm:gap-2.5 relative min-w-0 pointer-events-auto bg-black/75 backdrop-blur-md px-3 py-1.5 rounded-2xl border border-white/10 shadow-2xl'
+              : 'flex flex-wrap items-center justify-end gap-1 sm:gap-2.5 relative min-w-0'}>
               {/* Stream Source Switcher (Auto, Anime1, FramexTV, HiAnime) */}
               <div className="relative" ref={sourceMenuRef}>
                 <button
@@ -4833,6 +5176,7 @@ export default function VideoPlayer({
               </div>
 
               {/* Quick Aspect Ratio Toggle (Fit / Cover / Stretch) */}
+              {!isEmbedSource && (
               <button
                 onClick={() => {
                   setVideoFit(prev => prev === 'contain' ? 'cover' : prev === 'cover' ? 'fill' : 'contain');
@@ -4845,8 +5189,10 @@ export default function VideoPlayer({
                   {videoFit === 'contain' ? 'Fit' : videoFit === 'cover' ? 'Fill' : '100%'}
                 </span>
               </button>
+              )}
 
               {/* FSR (FidelityFX Super Resolution) toggle + preset */}
+              {!isEmbedSource && (
               <div className="relative">
                 <button
                   type="button"
@@ -4908,9 +5254,10 @@ export default function VideoPlayer({
                   );
                 })()}
               </div>
+              )}
 
               {/* Quality Selector */}
-              {availableQualities.length > 0 && (
+              {!isEmbedSource && availableQualities.length > 0 && (
                 <div className="relative">
                   <button
                     onClick={() => { setShowQualityMenu(!showQualityMenu); setShowSubtitlesMenu(false); }}
@@ -4952,6 +5299,7 @@ export default function VideoPlayer({
               )}
 
               {/* Subtitles Track Selector */}
+              {!isEmbedSource && (
               <div className="relative" ref={subMenuRef}>
                 <button
                   onClick={() => { setShowSubtitlesMenu(!showSubtitlesMenu); setShowQualityMenu(false); }}
@@ -4990,8 +5338,9 @@ export default function VideoPlayer({
                     const isJa = isJapanese(label);
                     const isEn = /(eng|english|\ben\b)/i.test(label);
                     const isLocal = isLocalSubtitleTrack(track);
-                    const isEmbedded = isHlsEmbeddedSubtitle(track);
-                    // Label-only tracks (no URL and no hls.js track index) stay in the menu
+                    const isEmbedded = isHlsEmbeddedSubtitle(track) || isNativeEmbeddedSubtitle(track);
+                    const isAiTrack = Boolean(track?.isAi || track?.isAutoTranslated);
+                    // Label-only tracks (no URL and no hls/native embedded track index) stay in the menu
                     // but are disabled WITH a reason instead of silently disappearing.
                     const disabled = !track?.url && !isEmbedded;
 
@@ -5021,11 +5370,11 @@ export default function VideoPlayer({
                           {isLocal && <span className="ml-1 text-[10px] text-amber-400 font-bold">[本機]</span>}
                           {isEmbedded && <span className="ml-1 text-[10px] text-sky-400 font-bold">[內嵌]</span>}
                           {track?.isEmbedded && !isEmbedded && <span className="ml-1 text-[10px] text-zinc-500">[內嵌標籤]</span>}
-                          {track?.isAi && <span className="ml-1 text-[10px] text-purple-400 font-bold">[AI]</span>}
-                          {isTw && !isLocal && !track?.isAi && !isEmbedded && <span className="ml-1 text-[10px] text-emerald-400 font-bold">[繁中]</span>}
-                          {isCn && !isTw && !isLocal && !track?.isAi && !isEmbedded && <span className="ml-1 text-[10px] text-cyan-400 font-bold">[簡中]</span>}
-                          {isJa && !isLocal && !track?.isAi && !isEmbedded && <span className="ml-1 text-[10px] text-indigo-400 font-bold">[JA]</span>}
-                          {isEn && !track?.isAi && !isEmbedded && <span className="ml-1 text-[10px] text-zinc-500">[EN]</span>}
+                          {isAiTrack && <span className="ml-1 text-[10px] text-purple-400 font-bold">[AI]</span>}
+                          {isTw && !isLocal && !isAiTrack && !isEmbedded && <span className="ml-1 text-[10px] text-emerald-400 font-bold">[繁中]</span>}
+                          {isCn && !isTw && !isLocal && !isAiTrack && !isEmbedded && <span className="ml-1 text-[10px] text-cyan-400 font-bold">[簡中]</span>}
+                          {isJa && !isLocal && !isAiTrack && !isEmbedded && <span className="ml-1 text-[10px] text-indigo-400 font-bold">[JA]</span>}
+                          {isEn && !isAiTrack && !isEmbedded && <span className="ml-1 text-[10px] text-zinc-500">[EN]</span>}
                           {disabled && <span className="ml-1 text-[10px] text-zinc-500">〔無字幕檔〕</span>}
                         </span>
                         {selectedSubIndex === index && <Check className="w-3.5 h-3.5 shrink-0" />}
@@ -5153,6 +5502,7 @@ export default function VideoPlayer({
                   );
                 })()}
               </div>
+              )}
 
               {/* In-Player Episode Selector Button */}
               <button

@@ -546,22 +546,29 @@ async function resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode
     Origin: 'https://zokoanime.video'
   };
 
-  const rawSubtitles = (streamConfig.subtitles || []).map(s => {
-    const origLang = s.label || s.lang || 'Subtitles';
-    let cleanLang = origLang;
-    if (isTradZh(origLang)) {
-      cleanLang = `繁體中文 (官方 / CHT) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
-    } else if (isSimpZh(origLang)) {
-      cleanLang = `简体中文 (官方 / CHS) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
-    }
+  const rawSubtitles = (streamConfig.subtitles || [])
+    .filter(s => {
+      if (!s) return false;
+      const kind = String(s.kind || '').toLowerCase();
+      if (kind === 'thumbnails' || kind === 'chapters' || kind === 'metadata') return false;
+      return Boolean(s.src || s.file || s.url);
+    })
+    .map(s => {
+      const origLang = s.label || s.lang || 'Subtitles';
+      let cleanLang = origLang;
+      if (isTradZh(origLang)) {
+        cleanLang = `繁體中文 (官方 / CHT) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
+      } else if (isSimpZh(origLang)) {
+        cleanLang = `简体中文 (官方 / CHS) - ${origLang.replace(/chinese/i, '').replace(/[\(\)\[\]\-]/g, ' ').trim() || 'Full'}`.trim();
+      }
 
-    return {
-      lang: cleanLang,
-      rawLang: origLang,
-      url: s.src,
-      default: !!s.default
-    };
-  });
+      return {
+        lang: cleanLang,
+        rawLang: origLang,
+        url: s.src || s.file || s.url,
+        default: !!s.default
+      };
+    });
 
   const normalizedSubtitles = normalizeSubtitleTracks({
     tracks: rawSubtitles,
@@ -709,45 +716,65 @@ export async function resolveStream({
     } catch {}
   }
 
+  const finalizeSourceResult = (srcId, res, { ytAvailable = hasYouTube } = {}) => {
+    if (!res?.success) return res;
+    const normalized = {
+      ...res,
+      source: res.source || srcId,
+      activeSource: res.activeSource || srcId,
+      isEmbed: Boolean(res.isEmbed),
+      availableSources: res.availableSources || buildSourceList(srcId, { hasYouTube: ytAvailable })
+    };
+    if (
+      Array.isArray(normalized.subtitles) &&
+      normalized.subtitles.length > 0 &&
+      (!Array.isArray(normalized.proxiedSubtitles) || normalized.proxiedSubtitles.length === 0)
+    ) {
+      normalized.proxiedSubtitles = buildProxiedSubtitleTracks(normalized.subtitles);
+    }
+    return normalized;
+  };
+
   const trySource = async (srcId) => {
     // Every source receives the full runtime option bag (user-agent, proxy, cookies, 5dm domain, ...).
     const sourceOptions = { ...runtime, userAgent };
     switch (srcId) {
       case 'anime1': {
         const res = await resolveAnime1Stream({ title: animeTitle, candidates: queryCandidates, episode, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'anime1', availableSources: buildSourceList('anime1', { hasYouTube }) } : res;
+        return finalizeSourceResult('anime1', res);
       }
       case '5dm': {
         const res = await resolveFiveDmStream({ title: animeTitle, candidates: queryCandidates, episode, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: '5dm', availableSources: buildSourceList('5dm', { hasYouTube }) } : res;
+        return finalizeSourceResult('5dm', res);
       }
       case 'bahamut': {
         const res = await resolveBahamutStream({ title: animeTitle, candidates: queryCandidates, episode, bahamutCookie, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'bahamut', availableSources: buildSourceList('bahamut', { hasYouTube }) } : res;
+        return finalizeSourceResult('bahamut', res);
       }
       case 'allanime': {
         const res = await resolveAllAnimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, anilistId, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'allanime', availableSources: buildSourceList('allanime', { hasYouTube }) } : res;
+        return finalizeSourceResult('allanime', res);
       }
       case 'gogoanime': {
         const res = await resolveGogoanimeStream({ title: animeTitle, candidates: queryCandidates, episode, mode, season, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'gogoanime', availableSources: buildSourceList('gogoanime', { hasYouTube }) } : res;
+        return finalizeSourceResult('gogoanime', res);
       }
       case 'framextv': {
         const res = await resolveFramexStream({ title: animeTitle, candidates: queryCandidates, episode, season, anilistId, tmdbId, mode, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'framextv', availableSources: buildSourceList('framextv', { hasYouTube }) } : res;
+        return finalizeSourceResult('framextv', res);
       }
       case 'hianime': {
-        return await resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube, userAgent });
+        const res = await resolveHiAnimeDirect({ animeTitle, queryCandidates, episode, mode, hasYouTube, userAgent });
+        return finalizeSourceResult('hianime', res);
       }
       case 'webembed': {
         const res = await resolveWebEmbedStream({ title: animeTitle, episode, mode, anilistId, customEmbedTemplate, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'webembed', availableSources: buildSourceList('webembed', { hasYouTube }) } : res;
+        return finalizeSourceResult('webembed', res);
       }
       case 'youtube': {
         if (!hasYouTube) return { success: false, error: 'YouTube 無此系列影集' };
         const res = await resolveYouTubeStream({ title: animeTitle, candidates: queryCandidates, episode, anilistId, options: sourceOptions });
-        return res?.success ? { ...res, activeSource: 'youtube', availableSources: buildSourceList('youtube', { hasYouTube: true }) } : res;
+        return finalizeSourceResult('youtube', res, { ytAvailable: true });
       }
       default:
         return { success: false, error: `Unknown source: ${srcId}` };

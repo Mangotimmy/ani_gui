@@ -22,7 +22,7 @@ const DownloadedFilesModal = React.lazy(() => import('./components/DownloadedFil
 const UserProfileModal = React.lazy(() => import('./components/UserProfileModal'));
 const ScheduleView = React.lazy(() => import('./components/ScheduleView'));
 import { 
-  Flame, Star, Trophy, Swords, Sparkles, Loader2, 
+  Flame, Trophy, Swords, Sparkles, Loader2, 
   Search, Heart, Calendar, History, Trash2, Clock, Play,
   Compass, Filter, Layers, ChevronDown, Building2, X
 } from 'lucide-react';
@@ -119,8 +119,9 @@ function findCachedAnimeById(animeId) {
   } catch {}
 
   try {
-    const rawHome = localStorage.getItem('aniflix_home_cache_v2');
-    if (rawHome) {
+    for (const cacheKey of ['aniflix_home_cache_v3', 'aniflix_home_cache_v2']) {
+      const rawHome = localStorage.getItem(cacheKey);
+      if (!rawHome) continue;
       const parsed = JSON.parse(rawHome);
       for (const key of Object.keys(parsed || {})) {
         const list = parsed[key];
@@ -217,8 +218,10 @@ function hasHomeCache() {
   const [upcoming, setUpcoming] = useState(() => getHomeCache('upcoming'));
   const [actionAnimes, setActionAnimes] = useState(() => getHomeCache('actionAnimes'));
   const [fantasyAnimes, setFantasyAnimes] = useState(() => getHomeCache('fantasyAnimes'));
-  const [recommendations, setRecommendations] = useState([]);
   const [isLoading, setIsLoading] = useState(() => !hasHomeCache());
+  const loadedTabsRef = useRef(new Set());
+  const inFlightTabsRef = useRef(new Set());
+  const [tabLoading, setTabLoading] = useState({});
   // Declared early: quickYears/availableFutureYears below read them during render.
   const [futureYears, setFutureYears] = useState([]);
   const [isDesktopShell, setIsDesktopShell] = useState(() => (
@@ -278,11 +281,17 @@ function hasHomeCache() {
 
   // Chinese titles resolve in the background server-side. Fetch the ones that finished and
   // patch the already-rendered lists once, so a Chinese UI stops showing Japanese names.
+  const titlePatchListsRef = useRef({});
   useEffect(() => {
     let cancelled = false;
     const timers = [];
     const patchTitles = async () => {
-      const lists = [trending, popular, topRated, actionAnimes, fantasyAnimes, upcoming, thisSeasonAnimes, catalogAnimes, recommendations, searchResults, favorites];
+      const cur = titlePatchListsRef.current;
+      const lists = [
+        cur.trending, cur.popular, cur.topRated, cur.actionAnimes,
+        cur.fantasyAnimes, cur.upcoming, cur.catalogAnimes,
+        cur.searchResults, cur.favorites
+      ];
       const ids = Array.from(new Set(
         lists.flat().filter(a => a && a.id && !(a.titleZhTW || a.titleZh)).map(a => a.id)
       )).slice(0, 150);
@@ -291,20 +300,32 @@ function hasHomeCache() {
         const res = await fetch(`/api/anime/titles?ids=${ids.join(',')}`);
         const d = await res.json();
         if (cancelled || !d?.success || !d.data || Object.keys(d.data).length === 0) return;
-        const apply = (list) => list.map(a => (
-          a && a.id && d.data[String(a.id)]
-            ? { ...a, ...d.data[String(a.id)], titleZhStatus: 'ok' }
-            : a
-        ));
+        const apply = (list) => {
+          if (!Array.isArray(list) || list.length === 0) return list;
+          let changed = false;
+          const next = list.map((a) => {
+            const patch = a && a.id ? d.data[String(a.id)] : null;
+            if (!patch) return a;
+            if (
+              a.titleZhStatus === 'ok' &&
+              a.titleZhTW === patch.titleZhTW &&
+              a.titleZh === patch.titleZh &&
+              a.titleZhCN === patch.titleZhCN
+            ) {
+              return a;
+            }
+            changed = true;
+            return { ...a, ...patch, titleZhStatus: 'ok' };
+          });
+          return changed ? next : list;
+        };
         setTrending(apply);
         setPopular(apply);
         setTopRated(apply);
         setActionAnimes(apply);
         setFantasyAnimes(apply);
         setUpcoming(apply);
-        setThisSeasonAnimes(apply);
         setCatalogAnimes(apply);
-        setRecommendations(apply);
         setSearchResults(apply);
         setFavorites(apply);
       } catch {}
@@ -315,44 +336,35 @@ function hasHomeCache() {
       cancelled = true;
       timers.forEach(clearTimeout);
     };
-  }, [isLoading]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isLoading]);
 
-  // Infinite Horizontal Carousel Pagination State
+  // Category Tab Pagination State
   const [carouselPages, setCarouselPages] = useState({
-    thisSeason: 1,
     trending: 1,
     topRated: 1,
-    popular: 1,
     upcoming: 1,
     action: 1,
     fantasy: 1,
-    recommendations: 1,
   });
   const [carouselLoadingMore, setCarouselLoadingMore] = useState({});
   const [carouselHasMore, setCarouselHasMore] = useState({
-    thisSeason: true,
     trending: true,
     topRated: true,
-    popular: true,
     upcoming: true,
     action: true,
     fantasy: true,
-    recommendations: true,
   });
 
   // Prefetch cache for instant 0ms "Load More" pagination
   const paginationPrefetchRef = useRef(new Map());
   const loadMoreSentinelRef = useRef(null);
 
-  const getCarouselPageUrl = useCallback((category, pageNum, seasonYear = CURRENT_YEAR, seasonName = 'FALL') => {
+  const getCarouselPageUrl = useCallback((category, pageNum) => {
     if (category === 'trending') return `/api/trending?page=${pageNum}&perPage=50`;
     if (category === 'topRated') return `/api/top-rated?page=${pageNum}&perPage=50`;
-    if (category === 'popular') return `/api/popular?page=${pageNum}&perPage=50`;
     if (category === 'upcoming') return `/api/upcoming?page=${pageNum}&perPage=50`;
     if (category === 'action') return `/api/genre/Action?page=${pageNum}&perPage=50`;
     if (category === 'fantasy') return `/api/genre/Fantasy?page=${pageNum}&perPage=50`;
-    if (category === 'thisSeason') return `/api/catalog?year=${seasonYear}&season=${seasonName}&page=${pageNum}&perPage=50`;
-    if (category === 'recommendations') return `/api/trending?page=${pageNum}&perPage=50`;
     return '';
   }, []);
 
@@ -377,7 +389,7 @@ function hasHomeCache() {
     const nextPage = (carouselPages[category] || 1) + 1;
 
     try {
-      const url = getCarouselPageUrl(category, nextPage, currentSeasonInfo.year, currentSeasonInfo.season);
+      const url = getCarouselPageUrl(category, nextPage);
 
       if (url) {
         let res = null;
@@ -392,17 +404,14 @@ function hasHomeCache() {
         if (items && items.length > 0) {
           if (category === 'trending') setTrending(prev => mergeUniqueAnimes(prev, items));
           else if (category === 'topRated') setTopRated(prev => mergeUniqueAnimes(prev, items));
-          else if (category === 'popular') setPopular(prev => mergeUniqueAnimes(prev, items));
           else if (category === 'upcoming') setUpcoming(prev => mergeUniqueAnimes(prev, items));
           else if (category === 'action') setActionAnimes(prev => mergeUniqueAnimes(prev, items));
           else if (category === 'fantasy') setFantasyAnimes(prev => mergeUniqueAnimes(prev, items));
-          else if (category === 'thisSeason') setThisSeasonAnimes(prev => mergeUniqueAnimes(prev, items));
-          else if (category === 'recommendations') setRecommendations(prev => mergeUniqueAnimes(prev, items));
 
           setCarouselPages(prev => ({ ...prev, [category]: nextPage }));
 
           // Prefetch N+1 page in the background for instant next click
-          const nextPrefetchUrl = getCarouselPageUrl(category, nextPage + 1, currentSeasonInfo.year, currentSeasonInfo.season);
+          const nextPrefetchUrl = getCarouselPageUrl(category, nextPage + 1);
           prefetchUrlInBackground(nextPrefetchUrl);
         } else {
           setCarouselHasMore(prev => ({ ...prev, [category]: false }));
@@ -417,7 +426,6 @@ function hasHomeCache() {
 
   // Catalog & Seasonal Content State
   const [currentSeasonInfo, setCurrentSeasonInfo] = useState({ year: CURRENT_YEAR, season: 'FALL', label: `Fall ${CURRENT_YEAR}` });
-  const [thisSeasonAnimes, setThisSeasonAnimes] = useState(() => getHomeCache('thisSeasonAnimes'));
   const [catalogYear, setCatalogYear] = useState(CURRENT_YEAR);
   const [catalogRange, setCatalogRange] = useState(null);
 
@@ -484,15 +492,12 @@ function hasHomeCache() {
     return list.filter(a => !a.isAdult && !(a.genres && a.genres.includes('Hentai')));
   }, [hideR18]);
 
-  // Memoized carousel pipelines - Prevents 9x array re-allocations and stops UI draw thrashing
+  // Memoized carousel pipelines - Prevents array re-allocations and stops UI draw thrashing
   const filteredTrending = useMemo(() => filterAnimeList(trending), [trending, filterAnimeList]);
-  const filteredPopular = useMemo(() => filterAnimeList(popular), [popular, filterAnimeList]);
   const filteredTopRated = useMemo(() => filterAnimeList(topRated), [topRated, filterAnimeList]);
   const filteredAction = useMemo(() => filterAnimeList(actionAnimes), [actionAnimes, filterAnimeList]);
   const filteredFantasy = useMemo(() => filterAnimeList(fantasyAnimes), [fantasyAnimes, filterAnimeList]);
   const filteredUpcoming = useMemo(() => filterAnimeList(upcoming), [upcoming, filterAnimeList]);
-  const filteredThisSeason = useMemo(() => filterAnimeList(thisSeasonAnimes), [thisSeasonAnimes, filterAnimeList]);
-  const filteredRecommendations = useMemo(() => filterAnimeList(recommendations), [recommendations, filterAnimeList]);
 
   // User Preferences & Persistence (Favorites & Watch History)
   const [favorites, setFavorites] = useState(() => {
@@ -520,10 +525,22 @@ function hasHomeCache() {
     }
   });
 
+  titlePatchListsRef.current = {
+    trending,
+    popular,
+    topRated,
+    actionAnimes,
+    fantasyAnimes,
+    upcoming,
+    catalogAnimes,
+    searchResults,
+    favorites
+  };
+
   // Live catalog map to keep favorites synchronized with the freshest main page data (titles, score, episodes, status)
   const catalogAnimeMap = useMemo(() => {
     const map = new Map();
-    const lists = [trending, popular, topRated, actionAnimes, fantasyAnimes, upcoming, thisSeasonAnimes, catalogAnimes, recommendations, searchResults];
+    const lists = [trending, popular, topRated, actionAnimes, fantasyAnimes, upcoming, catalogAnimes, searchResults];
     lists.forEach(list => {
       if (Array.isArray(list)) {
         list.forEach(item => {
@@ -532,7 +549,7 @@ function hasHomeCache() {
       }
     });
     return map;
-  }, [trending, popular, topRated, actionAnimes, fantasyAnimes, upcoming, thisSeasonAnimes, catalogAnimes, recommendations, searchResults]);
+  }, [trending, popular, topRated, actionAnimes, fantasyAnimes, upcoming, catalogAnimes, searchResults]);
 
   // Synchronized favorites: merged with fresh catalog data so titles, episodes, score, cover, and status match the main page 100%
   const synchronizedFavorites = useMemo(() => {
@@ -1052,6 +1069,16 @@ function hasHomeCache() {
     };
   }, []);
 
+  const mergeHomeCache = useCallback((patch) => {
+    if (typeof window === 'undefined' || !patch || Object.keys(patch).length === 0) return;
+    try {
+      const raw = localStorage.getItem(HOME_CACHE_KEY);
+      const existing = raw ? JSON.parse(raw) : {};
+      const next = { ...(existing && typeof existing === 'object' ? existing : {}), ...patch };
+      localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(next));
+    } catch {}
+  }, []);
+
   // 1. Initial Content Data Fetching (Parallelized SWR Background Revalidation)
   useEffect(() => {
     async function loadInitialData() {
@@ -1061,60 +1088,40 @@ function hasHomeCache() {
       }
 
       try {
-        const now = new Date();
-        const currentYear = now.getFullYear();
-        const m = now.getMonth() + 1;
-        const currentSeason = (m >= 1 && m <= 3) ? 'WINTER' : (m >= 4 && m <= 6) ? 'SPRING' : (m >= 7 && m <= 9) ? 'SUMMER' : 'FALL';
-
         const safeFetch = (url) =>
           fetchJsonWithRetry(url, {}, { retries: 1, retryDelayMs: 800, requireSuccess: true })
             .catch(() => ({ success: false }));
 
-        // Wave 1: Above-the-fold primary data (avoids 10-request AniList rate-limit spike on boot)
-        const [trendRes, seasonRes, thisSeasonData] = await Promise.all([
+        // Wave 1: Above-the-fold primary data (HeroBanner + Catalog season info)
+        const [trendRes, seasonRes] = await Promise.all([
           safeFetch('/api/trending?perPage=50'),
-          safeFetch('/api/catalog/current-season'),
-          safeFetch(`/api/catalog?year=${currentYear}&season=${currentSeason}&perPage=50`)
+          safeFetch('/api/catalog/current-season')
         ]);
 
         const newCache = {};
         if (trendRes.success && Array.isArray(trendRes.data) && trendRes.data.length > 0) {
           setTrending(trendRes.data);
           newCache.trending = trendRes.data;
-        }
-        if (thisSeasonData.success && Array.isArray(thisSeasonData.media) && thisSeasonData.media.length > 0) {
-          setThisSeasonAnimes(thisSeasonData.media);
-          newCache.thisSeasonAnimes = thisSeasonData.media;
+          loadedTabsRef.current.add('trending');
+        } else {
+          // Fallback only if trending is empty so HeroBanner still has a featured anime
+          const popRes = await safeFetch('/api/popular?perPage=20');
+          if (popRes.success && Array.isArray(popRes.data) && popRes.data.length > 0) {
+            setPopular(popRes.data);
+            newCache.popular = popRes.data;
+          }
         }
         if (seasonRes && seasonRes.success) {
           setCurrentSeasonInfo({ year: seasonRes.year, season: seasonRes.season, label: seasonRes.label });
           setCatalogYear(seasonRes.year);
         }
 
-        // Unblock initial render as soon as above-the-fold shelves arrive
+        // Unblock initial render as soon as above-the-fold data arrives
         setIsLoading(false);
 
-        // Wave 2: Secondary shelves staggered slightly to stay well within AniList rate limits
-        await new Promise((r) => setTimeout(r, 250));
-        const [popRes, topRes, upRes, actRes, fanRes] = await Promise.all([
-          safeFetch('/api/popular?perPage=50'),
-          safeFetch('/api/top-rated?perPage=50'),
-          safeFetch('/api/upcoming?perPage=50'),
-          safeFetch('/api/genre/Action?perPage=50'),
-          safeFetch('/api/genre/Fantasy?perPage=50')
-        ]);
-
-        if (popRes.success && Array.isArray(popRes.data) && popRes.data.length > 0) { setPopular(popRes.data); newCache.popular = popRes.data; }
-        if (topRes.success && Array.isArray(topRes.data) && topRes.data.length > 0) { setTopRated(topRes.data); newCache.topRated = topRes.data; }
-        if (actRes.success && Array.isArray(actRes.data) && actRes.data.length > 0) { setActionAnimes(actRes.data); newCache.actionAnimes = actRes.data; }
-        if (fanRes.success && Array.isArray(fanRes.data) && fanRes.data.length > 0) { setFantasyAnimes(fanRes.data); newCache.fantasyAnimes = fanRes.data; }
-        if (upRes.success && Array.isArray(upRes.data) && upRes.data.length > 0) { setUpcoming(upRes.data); newCache.upcoming = upRes.data; }
-
-        try {
-          if (Object.keys(newCache).length > 0) {
-            localStorage.setItem(HOME_CACHE_KEY, JSON.stringify(newCache));
-          }
-        } catch {}
+        if (Object.keys(newCache).length > 0) {
+          mergeHomeCache(newCache);
+        }
       } catch (err) {
         console.error('Failed to load anime categories:', err);
       } finally {
@@ -1144,35 +1151,7 @@ function hasHomeCache() {
       .catch(() => {});
   }, []);
 
-  // 2. Fetch Personalized Recommendations
-  useEffect(() => {
-    async function loadRecs() {
-      try {
-        const res = await fetch('/api/recommendations', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            favoriteIds: favorites.map(f => f.id),
-            favorites: favorites.map(slimAnimeForSync),
-            watchHistory: watchHistory.slice(0, 300).map(item => (
-              item && item.anime ? { ...item, anime: slimAnimeForSync(item.anime) } : item
-            )),
-            limit: 60
-          })
-        });
-        const d = await res.json();
-        if (d.success && Array.isArray(d.data)) {
-          setRecommendations(d.data);
-        }
-      } catch (err) {
-        console.warn('Failed to fetch recommendations:', err);
-      }
-    }
-
-    loadRecs();
-  }, [favorites, watchHistory]);
-
-  // 3. Catalog Fetching Handler (with background next-page prefetch)
+  // 2. Catalog Fetching Handler (with background next-page prefetch)
   const buildCatalogUrl = useCallback((year, season, sort, page, studio, range) => {
     const sParam = season && season !== 'ALL' ? `&season=${season}` : '';
     const adultParam = `&isAdult=${!hideR18}`;
@@ -1219,13 +1198,42 @@ function hasHomeCache() {
   useEffect(() => {
     if (activeTab === 'catalog') {
       loadCatalogData(catalogYear, catalogSeason, catalogSort, 1, false, catalogStudio, catalogRange);
-    } else if (activeTab === 'upcoming') {
-      prefetchUrlInBackground(getCarouselPageUrl('upcoming', (carouselPages.upcoming || 1) + 1));
-    } else if (['trending', 'top-rated', 'Action', 'Fantasy'].includes(activeTab)) {
-      const keyMap = { trending: 'trending', 'top-rated': 'topRated', Action: 'action', Fantasy: 'fantasy' };
-      const k = keyMap[activeTab];
-      if (k) prefetchUrlInBackground(getCarouselPageUrl(k, (carouselPages[k] || 1) + 1));
+      return;
     }
+
+    const tabConfigMap = {
+      trending: { key: 'trending', cacheKey: 'trending', url: '/api/trending?page=1&perPage=50', setter: setTrending },
+      upcoming: { key: 'upcoming', cacheKey: 'upcoming', url: '/api/upcoming?page=1&perPage=50', setter: setUpcoming },
+      'top-rated': { key: 'topRated', cacheKey: 'topRated', url: '/api/top-rated?page=1&perPage=50', setter: setTopRated },
+      Action: { key: 'action', cacheKey: 'actionAnimes', url: '/api/genre/Action?page=1&perPage=50', setter: setActionAnimes },
+      Fantasy: { key: 'fantasy', cacheKey: 'fantasyAnimes', url: '/api/genre/Fantasy?page=1&perPage=50', setter: setFantasyAnimes },
+    };
+
+    const tabCfg = tabConfigMap[activeTab];
+    if (!tabCfg) return;
+
+    const { key, cacheKey, url, setter } = tabCfg;
+    if (!loadedTabsRef.current.has(key) && !inFlightTabsRef.current.has(key)) {
+      inFlightTabsRef.current.add(key);
+      setTabLoading(prev => ({ ...prev, [key]: true }));
+      fetchJsonWithRetry(url, {}, { retries: 1, retryDelayMs: 800, requireSuccess: true })
+        .then((res) => {
+          const items = res?.data || res?.media || [];
+          if (res?.success && Array.isArray(items) && items.length > 0) {
+            setter(items);
+            mergeHomeCache({ [cacheKey]: items });
+            loadedTabsRef.current.add(key);
+          } else if (res?.success) {
+            loadedTabsRef.current.add(key);
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlightTabsRef.current.delete(key);
+          setTabLoading(prev => ({ ...prev, [key]: false }));
+        });
+    }
+    prefetchUrlInBackground(getCarouselPageUrl(key, (carouselPages[key] || 1) + 1));
   }, [activeTab, catalogYear, catalogSeason, catalogSort, catalogStudio, hideR18, catalogRange]);
 
   // IntersectionObserver early auto-trigger when scrolling within 600px of Load More button
@@ -1356,12 +1364,6 @@ function hasHomeCache() {
 
     connect();
 
-    // Load initial settings
-    fetch('/api/settings')
-      .then(r => r.json())
-      .then(d => { if (d.downloadDir) setDownloadDir(d.downloadDir); })
-      .catch(() => {});
-
     return () => {
       disposed = true;
       stopPolling();
@@ -1448,13 +1450,39 @@ function hasHomeCache() {
   }, []);
 
   // Periodic Favorite Airing Status Checker
+  const favoritesRef = useRef(favorites);
+  favoritesRef.current = favorites;
+  const prevFavIdsRef = useRef(new Set());
+  const favoriteIdsKey = useMemo(
+    () => favorites.map(f => f?.id).filter(Boolean).sort().join(','),
+    [favorites]
+  );
+
   useEffect(() => {
-    if (favorites.length > 0) {
-      checkFavoritesForNewAiring(favorites);
-      const interval = setInterval(() => checkFavoritesForNewAiring(favorites), 15 * 60 * 1000);
-      return () => clearInterval(interval);
+    const currentIds = new Set(favoriteIdsKey ? favoriteIdsKey.split(',') : []);
+    if (currentIds.size === 0) {
+      prevFavIdsRef.current = currentIds;
+      return undefined;
     }
-  }, [favorites]);
+    let hasNewAddition = false;
+    for (const id of currentIds) {
+      if (!prevFavIdsRef.current.has(id)) {
+        hasNewAddition = true;
+        break;
+      }
+    }
+    prevFavIdsRef.current = currentIds;
+
+    if (hasNewAddition) {
+      checkFavoritesForNewAiring(favoritesRef.current);
+    }
+    const interval = setInterval(() => {
+      if (favoritesRef.current.length > 0) {
+        checkFavoritesForNewAiring(favoritesRef.current);
+      }
+    }, 15 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, [favoriteIdsKey]);
 
   // Handlers for Player & Downloads
   const handlePlay = (anime, episode = 1, audioMode = 'sub') => {
@@ -1936,9 +1964,17 @@ function hasHomeCache() {
     } catch {}
   }, []);
 
-  const activeDownloadsCount = downloadTasks.filter(
-    t => t.status === 'DOWNLOADING' || t.status === 'QUEUED'
-  ).length;
+  const activeDownloadsCount = useMemo(
+    () => downloadTasks.filter(t => t.status === 'DOWNLOADING' || t.status === 'QUEUED').length,
+    [downloadTasks]
+  );
+
+  const enableBackdropBlur = Boolean(gpuSettings?.enableBackdropBlur);
+  const isMainPageObscured = Boolean(
+    selectedAnime || activePlayer || isSettingsOpen || isDownloadsOpen ||
+    isUserProfileOpen || batchDownloadData || isDownloadedFilesOpen ||
+    isSetupWizardOpen || pendingRoute
+  );
 
   return (
     <div className="min-h-screen bg-[#141414] text-white flex flex-col justify-between selection:bg-[#E50914] selection:text-white">
@@ -1968,25 +2004,30 @@ function hasHomeCache() {
         t={t}
         theme={theme}
         onToggleTheme={(nextTheme) => setTheme(nextTheme)}
+        enableBackdropBlur={enableBackdropBlur}
       />
 
-      {/* Top Status & Announcement Marquee Bar */}
-      {activeTab === 'home' && !searchQuery && (
-        <div className="pt-[58px] sm:pt-[64px] relative z-30">
-          <MarqueeTicker 
-            currentLang={currentLang}
-            isContainer={serverInfo.isContainer}
-            todayAiring={todayAiring}
-            onOpenAnime={setSelectedAnime}
-          />
-        </div>
-      )}
+      {/* Main Content Area: smart single-source padding from measured fixed header bottom */}
+      <main
+        className="flex-1 pb-16"
+        style={{ paddingTop: 'var(--chrome-top-h, calc(var(--titlebar-h, 0px) + var(--navbar-h, 64px)))' }}
+      >
+        {/* Top Status & Announcement Marquee Bar */}
+        {activeTab === 'home' && !searchQuery && (
+          <div className="relative z-30 min-h-[36px]">
+            <MarqueeTicker 
+              currentLang={currentLang}
+              isContainer={serverInfo.isContainer}
+              todayAiring={todayAiring}
+              onOpenAnime={setSelectedAnime}
+              paused={isMainPageObscured}
+            />
+          </div>
+        )}
 
-      {/* Main Content Area */}
-      <main className="flex-1 pb-16">
         {/* Search Results Grid View */}
         {searchQuery ? (
-          <div className="pt-24 px-4 md:px-12">
+          <div className="pt-6 px-4 md:px-12">
             <div className="flex items-center gap-2 mb-6">
               <Search className="w-5 h-5 text-[#E50914]" />
               <h2 className="text-xl font-bold">
@@ -2022,7 +2063,7 @@ function hasHomeCache() {
           </div>
         ) : activeTab === 'favorites' ? (
           /* Favorites Tab Grid */
-          <div className="pt-24 px-4 md:px-12">
+          <div className="pt-6 px-4 md:px-12">
             <div className="flex items-center gap-2 mb-6">
               <Heart className="w-6 h-6 text-red-500 fill-red-500" />
               <h2 className="text-2xl font-black text-white">{t('myFavorites')} ({filteredFavorites.length})</h2>
@@ -2056,7 +2097,7 @@ function hasHomeCache() {
           </div>
         ) : activeTab === 'history' ? (
           /* Watch History Tab Grid */
-          <div className="pt-24 px-4 md:px-12">
+          <div className="pt-6 px-4 md:px-12">
             <div className="flex items-center justify-between mb-6 flex-wrap gap-3">
               <div className="flex items-center gap-2">
                 <History className="w-6 h-6 text-indigo-400" />
@@ -2124,7 +2165,7 @@ function hasHomeCache() {
           </div>
         ) : activeTab === 'catalog' ? (
           /* Anime Catalog by Year & Season Tab Grid */
-          <div className="pt-24 px-4 md:px-12">
+          <div className="pt-6 px-4 md:px-12">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-400">
@@ -2180,7 +2221,7 @@ function hasHomeCache() {
                       if (catalogYear < d.from || catalogYear > d.to) setCatalogYear(d.from);
                     }}
                     title={`${d.from}–${d.to}`}
-                    className={`px-2.5 py-0.5 rounded-full text-xs font-semibold shrink-0 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
+                    className={`px-2.5 py-0.5 rounded-full text-xs font-semibold shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-400 ${
                       catalogRange?.from === d.from
                         ? 'bg-rose-600 text-white font-bold shadow'
                         : 'bg-zinc-800 text-zinc-400 hover:text-white hover:bg-zinc-700'
@@ -2228,7 +2269,7 @@ function hasHomeCache() {
                     onClick={() => {
                       setCatalogYear(yr);
                     }}
-                    className={`px-3 py-1 rounded-full text-xs font-semibold shrink-0 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] ${
+                    className={`px-3 py-1 rounded-full text-xs font-semibold shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E50914] ${
                       catalogYear === yr
                         ? 'bg-[#E50914] text-white shadow-md shadow-red-600/30 font-bold'
                         : 'bg-zinc-800/80 text-zinc-300 hover:bg-zinc-700 hover:text-white border border-zinc-700/50'
@@ -2349,7 +2390,7 @@ function hasHomeCache() {
           </div>
         ) : activeTab === 'schedule' ? (
           <Suspense fallback={
-            <div className="pt-28 px-4 md:px-12 text-zinc-400 text-sm flex items-center gap-2">
+            <div className="pt-8 px-4 md:px-12 text-zinc-400 text-sm flex items-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin text-amber-400" /> Loading schedule…
             </div>
           }>
@@ -2357,7 +2398,7 @@ function hasHomeCache() {
           </Suspense>
         ) : activeTab === 'upcoming' ? (
           /* Upcoming / Coming Soon Tab Grid */
-          <div className="pt-24 px-4 md:px-12">
+          <div className="pt-6 px-4 md:px-12">
             <div className="flex items-center justify-between mb-6 flex-wrap gap-3">
               <div className="flex items-center gap-2">
                 <Calendar className="w-6 h-6 text-indigo-400" />
@@ -2392,7 +2433,7 @@ function hasHomeCache() {
                     <button
                       onClick={() => handleLoadMoreCarousel('upcoming')}
                       disabled={carouselLoadingMore.upcoming}
-                      className="px-6 py-2.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs border border-zinc-700 flex items-center gap-2 transition-all disabled:opacity-50"
+                      className="px-6 py-2.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs border border-zinc-700 flex items-center gap-2 transition-colors disabled:opacity-50"
                     >
                       {carouselLoadingMore.upcoming ? <Loader2 className="w-4 h-4 animate-spin text-indigo-400" /> : <Layers className="w-4 h-4 text-indigo-400" />}
                       <span>{carouselLoadingMore.upcoming ? 'Loading more...' : t('loadMore')}</span>
@@ -2404,7 +2445,7 @@ function hasHomeCache() {
           </div>
         ) : ['trending', 'top-rated', 'Action', 'Fantasy'].includes(activeTab) ? (
           /* Dedicated Category Discover Grid with Unlimited Infinite Load More */
-          <div className="pt-24 px-4 md:px-12">
+          <div className="pt-6 px-4 md:px-12">
             {(() => {
               const catMap = {
                 trending: { title: t('trending'), icon: Flame, list: filteredTrending, key: 'trending', color: 'text-amber-400' },
@@ -2414,6 +2455,7 @@ function hasHomeCache() {
               };
               const config = catMap[activeTab] || catMap.trending;
               const IconComp = config.icon;
+              const isTabFetching = Boolean(tabLoading[config.key] || (config.key === 'trending' && isLoading));
               return (
                 <>
                   <div className="flex items-center justify-between mb-6 flex-wrap gap-3">
@@ -2423,39 +2465,48 @@ function hasHomeCache() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
-                    {config.list.map((anime) => (
-                      <AnimeCard
-                        key={anime.id}
-                        anime={anime}
-                        currentLang={currentLang}
-                        onPlay={handlePlay}
-                        onDownload={handleOpenBatchDownload}
-                        onMoreInfo={setSelectedAnime}
-                        isFavorite={favoriteIds.has(anime.id)}
-                        onToggleFavorite={handleToggleFavorite}
-                      />
-                    ))}
-                  </div>
-
-                  {carouselHasMore[config.key] && (
-                    <div ref={loadMoreSentinelRef} className="mt-8 mb-12 flex justify-center">
-                      <button
-                        onClick={() => handleLoadMoreCarousel(config.key)}
-                        disabled={carouselLoadingMore[config.key]}
-                        className="px-6 py-2.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs border border-zinc-700 flex items-center gap-2 transition-all disabled:opacity-50"
-                      >
-                        {carouselLoadingMore[config.key] ? <Loader2 className="w-4 h-4 animate-spin text-red-500" /> : <Layers className="w-4 h-4 text-red-500" />}
-                        <span>{carouselLoadingMore[config.key] ? 'Loading more...' : t('loadMore')}</span>
-                      </button>
+                  {config.list.length === 0 && isTabFetching ? (
+                    <div className="h-64 flex flex-col items-center justify-center text-zinc-500">
+                      <Loader2 className={`w-8 h-8 animate-spin ${config.color}`} />
+                      <p className="text-sm mt-3">Loading...</p>
                     </div>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-4">
+                        {config.list.map((anime) => (
+                          <AnimeCard
+                            key={anime.id}
+                            anime={anime}
+                            currentLang={currentLang}
+                            onPlay={handlePlay}
+                            onDownload={handleOpenBatchDownload}
+                            onMoreInfo={setSelectedAnime}
+                            isFavorite={favoriteIds.has(anime.id)}
+                            onToggleFavorite={handleToggleFavorite}
+                          />
+                        ))}
+                      </div>
+
+                      {carouselHasMore[config.key] && (
+                        <div ref={loadMoreSentinelRef} className="mt-8 mb-12 flex justify-center">
+                          <button
+                            onClick={() => handleLoadMoreCarousel(config.key)}
+                            disabled={carouselLoadingMore[config.key]}
+                            className="px-6 py-2.5 rounded-full bg-zinc-800 hover:bg-zinc-700 text-white font-semibold text-xs border border-zinc-700 flex items-center gap-2 transition-colors disabled:opacity-50"
+                          >
+                            {carouselLoadingMore[config.key] ? <Loader2 className="w-4 h-4 animate-spin text-red-500" /> : <Layers className="w-4 h-4 text-red-500" />}
+                            <span>{carouselLoadingMore[config.key] ? 'Loading more...' : t('loadMore')}</span>
+                          </button>
+                        </div>
+                      )}
+                    </>
                   )}
                 </>
               );
             })()}
           </div>
         ) : (
-          /* Normal Netflix Browsing Rows */
+          /* Home View: Hero Banner + Continue Watching */
           <>
             {/* Top Featured Hero Banner (with zero-CLS skeleton placeholder) */}
             {activeTab === 'home' && (
@@ -2467,6 +2518,7 @@ function hasHomeCache() {
                   onPlay={handlePlay}
                   onDownload={handleOpenBatchDownload}
                   onMoreInfo={handleMoreInfo}
+                  enableBackdropBlur={enableBackdropBlur}
                 />
               ) : (
                 <div className="relative w-full h-[76vh] min-h-[580px] max-h-[820px] select-none overflow-hidden bg-gradient-to-b from-zinc-950 via-zinc-900/60 to-[#141414] flex flex-col justify-end pt-20 pb-16 sm:pb-20 md:pb-24 px-4 md:px-12">
@@ -2492,184 +2544,24 @@ function hasHomeCache() {
               </div>
             )}
 
-            {/* Horizontal Carousels */}
-            {!isLoading && (
-              <div className={`space-y-6 min-h-[600px] ${activeTab === 'home' ? 'relative z-20 -mt-8 md:-mt-12' : 'pt-24'}`}>
-                {/* 0. Continue Watching Carousel */}
-                {activeTab === 'home' && watchHistory.length > 0 && (
-                  <AnimeCarousel
-                    title={t('continueWatching')}
-                    subtitle={t('continueWatchingSub')}
-                    icon={History}
-                    animes={filteredWatchHistoryAnimes}
-                    currentLang={currentLang}
-                    onPlay={(anime) => {
-                      const historyItem = watchHistory.find(w => w.anime?.id === anime.id);
-                      handlePlay(anime, historyItem?.episode || 1);
-                    }}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                  />
-                )}
-
-                {/* 1. Personalized Recommendations Carousel */}
-                {activeTab === 'home' && recommendations.length > 0 && (
-                  <AnimeCarousel
-                    title={t('recommendedForYou')}
-                    subtitle={
-                      watchHistory.length > 0 && favorites.length > 0
-                        ? t('recommendedSubBoth')
-                        : favorites.length > 0
-                        ? t('recommendedSubFav')
-                        : t('recommendedSubHist')
-                    }
-                    icon={Sparkles}
-                    animes={filteredRecommendations}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('recommendations')}
-                    isLoadingMore={Boolean(carouselLoadingMore.recommendations)}
-                    hasMore={Boolean(carouselHasMore.recommendations)}
-                    isRecommendation={true}
-                  />
-                )}
-
-                {/* 2. This Season's Anime Carousel */}
-                {activeTab === 'home' && thisSeasonAnimes.length > 0 && (
-                  <AnimeCarousel
-                    title={`${t('seasonNow')} (${currentSeasonInfo.label})`}
-                    subtitle={t('seasonNowSub')}
-                    icon={Compass}
-                    animes={filteredThisSeason}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('thisSeason')}
-                    isLoadingMore={Boolean(carouselLoadingMore.thisSeason)}
-                    hasMore={Boolean(carouselHasMore.thisSeason)}
-                  />
-                )}
-
-                {/* 3. Trending Now (TRENDING_DESC — 熱門新番) */}
-                {activeTab === 'home' && (
-                  <AnimeCarousel
-                    title={t('trending')}
-                    subtitle={currentLang.startsWith('zh') ? '目前最受討論的當季熱門新番' : 'Currently trending anime right now'}
-                    icon={Flame}
-                    animes={filteredTrending}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('trending')}
-                    isLoadingMore={Boolean(carouselLoadingMore.trending)}
-                    hasMore={Boolean(carouselHasMore.trending)}
-                  />
-                )}
-
-                {/* 3b. All-Time Most Popular (POPULARITY_DESC — 人氣熱播) */}
-                {activeTab === 'home' && popular.length > 0 && (
-                  <AnimeCarousel
-                    title={t('trendingNow')}
-                    subtitle={t('trendingNowSub')}
-                    icon={Star}
-                    animes={filterAnimeList(popular)}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('popular')}
-                    isLoadingMore={Boolean(carouselLoadingMore.popular)}
-                    hasMore={Boolean(carouselHasMore.popular)}
-                  />
-                )}
-
-                {/* 4. Top Rated Anime */}
-                {activeTab === 'home' && (
-                  <AnimeCarousel
-                    title={t('highScoreClassics')}
-                    subtitle={t('highScoreClassicsSub')}
-                    icon={Trophy}
-                    animes={filteredTopRated}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('topRated')}
-                    isLoadingMore={Boolean(carouselLoadingMore.topRated)}
-                    hasMore={Boolean(carouselHasMore.topRated)}
-                  />
-                )}
-
-                {/* 6. Coming Soon & Anticipated Releases */}
-                {activeTab === 'home' && upcoming.length > 0 && (
-                  <AnimeCarousel
-                    title={t('upcoming')}
-                    subtitle={t('unreleasedNotice')}
-                    icon={Calendar}
-                    animes={filteredUpcoming}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('upcoming')}
-                    isLoadingMore={Boolean(carouselLoadingMore.upcoming)}
-                    hasMore={Boolean(carouselHasMore.upcoming)}
-                  />
-                )}
-
-                {/* 7. Action & Adventure */}
-                {activeTab === 'home' && (
-                  <AnimeCarousel
-                    title={t('actionCarousel')}
-                    icon={Swords}
-                    animes={filteredAction}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('action')}
-                    isLoadingMore={Boolean(carouselLoadingMore.action)}
-                    hasMore={Boolean(carouselHasMore.action)}
-                  />
-                )}
-
-                {/* 8. Sci-Fi & Fantasy */}
-                {activeTab === 'home' && (
-                  <AnimeCarousel
-                    title={t('fantasyCarousel')}
-                    icon={Sparkles}
-                    animes={filteredFantasy}
-                    currentLang={currentLang}
-                    onPlay={handlePlay}
-                    onDownload={handleOpenBatchDownload}
-                    onMoreInfo={handleMoreInfo}
-                    favoriteIds={favoriteIds}
-                    onToggleFavorite={handleToggleFavorite}
-                    onLoadMore={() => handleLoadMoreCarousel('fantasy')}
-                    isLoadingMore={Boolean(carouselLoadingMore.fantasy)}
-                    hasMore={Boolean(carouselHasMore.fantasy)}
-                  />
-                )}
+            {/* Continue Watching Carousel (only rendered when watch history has items) */}
+            {!isLoading && activeTab === 'home' && filteredWatchHistoryAnimes.length > 0 && (
+              <div className="space-y-6 relative z-20 -mt-8 md:-mt-12">
+                <AnimeCarousel
+                  title={t('continueWatching')}
+                  subtitle={t('continueWatchingSub')}
+                  icon={History}
+                  animes={filteredWatchHistoryAnimes}
+                  currentLang={currentLang}
+                  onPlay={(anime) => {
+                    const historyItem = watchHistory.find(w => w.anime?.id === anime.id);
+                    handlePlay(anime, historyItem?.episode || 1);
+                  }}
+                  onDownload={handleOpenBatchDownload}
+                  onMoreInfo={handleMoreInfo}
+                  favoriteIds={favoriteIds}
+                  onToggleFavorite={handleToggleFavorite}
+                />
               </div>
             )}
           </>
@@ -2686,10 +2578,12 @@ function hasHomeCache() {
         <div
           role="status"
           aria-live="polite"
-          className={`fixed bottom-5 right-5 z-[70] max-w-[min(360px,90vw)] flex items-start gap-2.5 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold shadow-2xl backdrop-blur-md ${
+          className={`fixed bottom-5 right-5 z-[70] max-w-[min(360px,90vw)] flex items-start gap-2.5 rounded-2xl border px-3.5 py-2.5 text-xs font-semibold shadow-2xl ${
+            enableBackdropBlur ? 'backdrop-blur-md' : ''
+          } ${
             backendToast.tone === 'warn'
-              ? 'bg-amber-950/90 border-amber-600/60 text-amber-200'
-              : 'bg-emerald-950/90 border-emerald-600/60 text-emerald-200'
+              ? `${enableBackdropBlur ? 'bg-amber-950/90' : 'bg-amber-950/95'} border-amber-600/60 text-amber-200`
+              : `${enableBackdropBlur ? 'bg-emerald-950/90' : 'bg-emerald-950/95'} border-emerald-600/60 text-emerald-200`
           }`}
         >
           <span className={`mt-0.5 w-2 h-2 rounded-full shrink-0 ${backendToast.tone === 'warn' ? 'bg-amber-400' : 'bg-emerald-400'}`} aria-hidden="true" />

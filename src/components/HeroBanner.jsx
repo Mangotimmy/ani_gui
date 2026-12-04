@@ -30,7 +30,8 @@ export default function HeroBanner({
   onDownload, 
   onMoreInfo, 
   currentLang = 'zh-TW',
-  t = (k) => k 
+  t = (k) => k,
+  enableBackdropBlur = false
 }) {
   const [chineseInfo, setChineseInfo] = useState(null);
 
@@ -124,7 +125,7 @@ export default function HeroBanner({
       <div className="relative z-10 h-full flex flex-col justify-end pt-20 pb-16 sm:pb-20 md:pb-24 px-4 md:px-12 max-w-3xl">
         {/* Rating & Details Pill */}
         <div className="flex items-center gap-2.5 mb-2.5 text-xs font-semibold">
-          <span className="text-emerald-400 font-bold flex items-center gap-1 bg-emerald-950/70 px-2 py-0.5 rounded border border-emerald-500/30 shadow-sm backdrop-blur-sm">
+          <span className={`text-emerald-400 font-bold flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-500/30 shadow-sm ${enableBackdropBlur ? 'bg-emerald-950/70 backdrop-blur-sm' : 'bg-emerald-950/90'}`}>
             <Star className="w-3.5 h-3.5 fill-emerald-400" />
             {scoreText}
           </span>
@@ -146,7 +147,10 @@ export default function HeroBanner({
         </div>
 
         {/* Title */}
-        <h1 className="text-2xl sm:text-4xl md:text-5xl font-black text-white drop-shadow-lg mb-2.5 leading-tight tracking-tight line-clamp-2">
+        <h1
+          className="text-2xl sm:text-4xl md:text-5xl font-black text-white mb-2.5 leading-tight tracking-tight line-clamp-2"
+          style={{ textShadow: '0 4px 12px rgba(0, 0, 0, 0.75)' }}
+        >
           {title}
         </h1>
 
@@ -156,7 +160,7 @@ export default function HeroBanner({
             {anime.genres.slice(0, 4).map((g) => {
               const localizedG = GENRE_MAP[g]?.[currentLang] || GENRE_MAP[g]?.['zh-TW'] || g;
               return (
-                <span key={g} className="text-[11px] sm:text-xs text-zinc-300 bg-white/10 px-2 py-0.5 rounded-full backdrop-blur-sm border border-white/5">
+                <span key={g} className={`text-[11px] sm:text-xs text-zinc-300 px-2 py-0.5 rounded-full border border-white/5 ${enableBackdropBlur ? 'bg-white/10 backdrop-blur-sm' : 'bg-zinc-900/85'}`}>
                   {localizedG}
                 </span>
               );
@@ -165,7 +169,10 @@ export default function HeroBanner({
         )}
 
         {/* Synopsis */}
-        <p className="text-xs sm:text-sm text-zinc-300 line-clamp-3 mb-5 drop-shadow leading-relaxed">
+        <p
+          className="text-xs sm:text-sm text-zinc-300 line-clamp-3 mb-5 leading-relaxed"
+          style={{ textShadow: '0 1px 4px rgba(0, 0, 0, 0.85)' }}
+        >
           {synopsis}
         </p>
 
@@ -184,7 +191,7 @@ export default function HeroBanner({
               ) : null}
               <button
                 onClick={() => onMoreInfo(activeAnimeObj)}
-                className="flex items-center gap-2 bg-zinc-700/80 hover:bg-zinc-600/80 text-white font-medium px-5 py-2.5 rounded-md transition-[transform,background-color] duration-200 backdrop-blur-sm hover:scale-105 motion-safe:active:scale-[0.96]"
+                className={`flex items-center gap-2 text-white font-medium px-5 py-2.5 rounded-md transition-[transform,background-color] duration-200 hover:scale-105 motion-safe:active:scale-[0.96] ${enableBackdropBlur ? 'bg-zinc-700/80 hover:bg-zinc-600/80 backdrop-blur-sm' : 'bg-zinc-800/90 hover:bg-zinc-700/90'}`}
               >
                 <Info className="w-5 h-5" />
                 <span>{currentLang === 'ja' ? '公開スケジュール' : currentLang.startsWith('zh') ? '開播排期與詳情' : 'Release Schedule'}</span>
@@ -210,7 +217,7 @@ export default function HeroBanner({
 
               <button
                 onClick={() => onMoreInfo(activeAnimeObj)}
-                className="flex items-center gap-2 bg-zinc-700/80 hover:bg-zinc-600/80 text-white font-medium px-4 py-2.5 rounded-md transition-[transform,background-color] duration-200 backdrop-blur-sm hover:scale-105 motion-safe:active:scale-[0.96]"
+                className={`flex items-center gap-2 text-white font-medium px-4 py-2.5 rounded-md transition-[transform,background-color] duration-200 hover:scale-105 motion-safe:active:scale-[0.96] ${enableBackdropBlur ? 'bg-zinc-700/80 hover:bg-zinc-600/80 backdrop-blur-sm' : 'bg-zinc-800/90 hover:bg-zinc-700/90'}`}
               >
                 <Info className="w-5 h-5" />
                 <span>{t('moreInfo') || '詳細情報'}</span>

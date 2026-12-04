@@ -493,6 +493,8 @@ export default function SettingsModal({
   const [enableBackdropBlur, setEnableBackdropBlur] = useState(gpuSettings?.enableBackdropBlur ?? false);
   const [mpvProfile, setMpvProfile] = useState(gpuSettings?.mpvProfile || 'igpu');
   const [gpuSavedNotice, setGpuSavedNotice] = useState(false);
+  const [gpuRestartNeeded, setGpuRestartNeeded] = useState(false);
+  const [liveGpuStatus, setLiveGpuStatus] = useState(null);
 
   const powershellSectionRef = useRef(null);
   const [isHighlightingPs, setIsHighlightingPs] = useState(false);
@@ -503,6 +505,14 @@ export default function SettingsModal({
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
+
+    if (isDesktopRuntime && typeof window !== 'undefined' && window.aniflixDesktop?.desktop?.getGpuStatus) {
+      window.aniflixDesktop.desktop.getGpuStatus()
+        .then((status) => {
+          if (!cancelled && status) setLiveGpuStatus(status);
+        })
+        .catch(() => {});
+    }
 
     setIsLoadingSettings(true);
     setLoadError(false);
@@ -945,8 +955,16 @@ export default function SettingsModal({
     const nextEnableBackdropBlur = key === 'enableBackdropBlur' ? value : enableBackdropBlur;
     const nextMpvProfile = key === 'mpvProfile' ? value : mpvProfile;
 
-    if (key === 'gpuProfile') setGpuProfile(value);
-    if (key === 'enableUpscale') setEnableUpscale(value);
+    if (key === 'gpuProfile') {
+      setGpuProfile(value);
+      setGpuRestartNeeded(true);
+    }
+    if (key === 'enableUpscale') {
+      setEnableUpscale(value);
+      // Keep legacy GPU card upscale toggle synchronized with the real WebGL2 FSR setting.
+      setSettings(prev => ({ ...prev, enableFsrUpscaling: Boolean(value) }));
+      onUpdateAppSettings?.({ enableFsrUpscaling: Boolean(value) }, { persisted: false });
+    }
     if (key === 'enableBackdropBlur') setEnableBackdropBlur(value);
     if (key === 'mpvProfile') setMpvProfile(value);
 
@@ -954,7 +972,8 @@ export default function SettingsModal({
       gpuProfile: nextGpuProfile,
       enableUpscale: nextEnableUpscale,
       enableBackdropBlur: nextEnableBackdropBlur,
-      mpvProfile: nextMpvProfile
+      mpvProfile: nextMpvProfile,
+      ...(key === 'enableUpscale' ? { enableFsrUpscaling: Boolean(value) } : {})
     });
     setGpuSavedNotice(true);
     setTimeout(() => setGpuSavedNotice(false), 2000);
@@ -1066,9 +1085,9 @@ export default function SettingsModal({
         key === 'gpuProfile' || key === 'enableUpscale' || key === 'enableBackdropBlur'
       )));
       if (isDesktopRuntime && resetGpu) {
-        setGpuProfile('standard');
+        setGpuProfile('igpu');
         setEnableUpscale(false);
-        setEnableBackdropBlur(true);
+        setEnableBackdropBlur(false);
       }
 
       // Re-sync the legacy toggles that were reset on the server.
@@ -1577,12 +1596,26 @@ export default function SettingsModal({
                 <p className="text-xs text-zinc-400 mt-0.5">{txt.gpuDesc}</p>
               </div>
             </div>
-            {gpuSavedNotice && (
-              <span className="text-xs font-bold text-emerald-400 bg-emerald-950/40 border border-emerald-600/50 px-2.5 py-0.5 rounded-full flex items-center gap-1.5">
-                <Check className="w-3.5 h-3.5" />
-                已儲存設定
-              </span>
-            )}
+            <div className="flex items-center gap-2 flex-wrap">
+              {liveGpuStatus && (
+                <span
+                  title={`video_decode: ${liveGpuStatus.features?.video_decode || 'unknown'} | compositing: ${liveGpuStatus.features?.gpu_compositing || 'unknown'}`}
+                  className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full border flex items-center gap-1.5 ${
+                    liveGpuStatus.hwDecodeActive
+                      ? 'text-emerald-300 bg-emerald-950/40 border-emerald-600/50'
+                      : 'text-amber-300 bg-amber-950/40 border-amber-600/50'
+                  }`}
+                >
+                  <span>{liveGpuStatus.hwDecodeActive ? 'GPU 硬解: 啟用' : 'GPU 硬解: 軟體/停用'}</span>
+                </span>
+              )}
+              {gpuSavedNotice && (
+                <span className="text-xs font-bold text-emerald-400 bg-emerald-950/40 border border-emerald-600/50 px-2.5 py-0.5 rounded-full flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5" />
+                  已儲存設定
+                </span>
+              )}
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-3">
@@ -1680,9 +1713,20 @@ export default function SettingsModal({
             ))}
           </div>
 
-          <div className="mt-3 p-2.5 rounded-xl bg-zinc-800/60 border border-zinc-700/60 text-[11px] text-zinc-300 flex items-center gap-2">
-            <RefreshCw className="w-3.5 h-3.5 text-red-400 shrink-0" />
-            <span>{txt.restartNotice}</span>
+          <div className="mt-3 p-2.5 rounded-xl bg-zinc-800/60 border border-zinc-700/60 text-[11px] text-zinc-300 flex items-center justify-between gap-2 flex-wrap">
+            <span className="flex items-center gap-2">
+              <RefreshCw className="w-3.5 h-3.5 text-red-400 shrink-0" />
+              <span>{txt.restartNotice}</span>
+            </span>
+            {gpuRestartNeeded && typeof window !== 'undefined' && window.aniflixDesktop?.desktop?.relaunch && (
+              <button
+                type="button"
+                onClick={() => window.aniflixDesktop.desktop.relaunch()}
+                className="px-2.5 py-1 rounded-lg bg-[#E50914] hover:bg-red-700 text-white font-bold text-[11px] transition-colors cursor-pointer shrink-0"
+              >
+                立即重啟套用
+              </button>
+            )}
           </div>
         </Card>
         )}

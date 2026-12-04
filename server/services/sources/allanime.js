@@ -97,64 +97,442 @@ export function parseMiruroSearchItems(html) {
   return items;
 }
 
+export function unescapeJsString(str = '') {
+  return String(str).replace(
+    /\\(?:u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([\\/"'nrtbf]))/g,
+    (m, uBrace, u4, x2, esc) => {
+      if (uBrace) return String.fromCodePoint(parseInt(uBrace, 16));
+      if (u4) return String.fromCharCode(parseInt(u4, 16));
+      if (x2) return String.fromCharCode(parseInt(x2, 16));
+      switch (esc) {
+        case '\\': return '\\';
+        case '/': return '/';
+        case '"': return '"';
+        case "'": return "'";
+        case 'n': return '\n';
+        case 'r': return '\r';
+        case 't': return '\t';
+        case 'b': return '\b';
+        case 'f': return '\f';
+        default: return m;
+      }
+    }
+  );
+}
+
+function readQuotedString(str, startIdx) {
+  const quote = str[startIdx];
+  let i = startIdx + 1;
+  let escaped = false;
+  while (i < str.length) {
+    const ch = str[i];
+    if (escaped) {
+      escaped = false;
+    } else if (ch === '\\') {
+      escaped = true;
+    } else if (ch === quote) {
+      const rawInner = str.slice(startIdx + 1, i);
+      return {
+        value: unescapeJsString(rawInner),
+        raw: str.slice(startIdx, i + 1),
+        nextIdx: i + 1
+      };
+    }
+    i++;
+  }
+  return {
+    value: unescapeJsString(str.slice(startIdx + 1)),
+    raw: str.slice(startIdx),
+    nextIdx: str.length
+  };
+}
+
+export function extractBracketed(str, openIdx, openChar = '[', closeChar = ']') {
+  if (!str || openIdx < 0 || str[openIdx] !== openChar) return null;
+  let depth = 0;
+  let inString = null;
+  let escaped = false;
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+    } else if (ch === openChar) {
+      depth++;
+    } else if (ch === closeChar) {
+      depth--;
+      if (depth === 0) return str.slice(openIdx, i + 1);
+    }
+  }
+  return null;
+}
+
+export function extractTopLevelObjects(arrayBody) {
+  const trimmed = String(arrayBody || '').trim();
+  if (!trimmed) return [];
+  const inner = trimmed.startsWith('[') && trimmed.endsWith(']')
+    ? trimmed.slice(1, -1)
+    : trimmed;
+
+  const objs = [];
+  let inString = null;
+  let escaped = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let objStart = -1;
+
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+    } else if (ch === '[') {
+      bracketDepth++;
+    } else if (ch === ']') {
+      if (bracketDepth > 0) bracketDepth--;
+    } else if (ch === '{') {
+      if (braceDepth === 0 && bracketDepth === 0) objStart = i;
+      braceDepth++;
+    } else if (ch === '}') {
+      if (braceDepth > 0) braceDepth--;
+      if (braceDepth === 0 && bracketDepth === 0 && objStart >= 0) {
+        objs.push(inner.slice(objStart, i + 1));
+        objStart = -1;
+      }
+    }
+  }
+
+  return objs;
+}
+
+function parseTopLevelKeyValues(objStr) {
+  const props = {};
+  const trimmed = String(objStr || '').trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return props;
+
+  let i = 1;
+  const end = trimmed.length - 1;
+  while (i < end) {
+    while (i < end && (trimmed[i] === ',' || /\s/.test(trimmed[i]))) i++;
+    if (i >= end) break;
+
+    let key = '';
+    if (trimmed[i] === '"' || trimmed[i] === "'") {
+      const q = readQuotedString(trimmed, i);
+      key = q.value;
+      i = q.nextIdx;
+    } else {
+      const kStart = i;
+      while (i < end && /[a-zA-Z0-9_$-]/.test(trimmed[i])) i++;
+      key = trimmed.slice(kStart, i);
+    }
+
+    while (i < end && /\s/.test(trimmed[i])) i++;
+    if (!key || trimmed[i] !== ':') {
+      // Skip unexpected token until top-level comma
+      let inStr = null;
+      let esc = false;
+      let depth = 0;
+      while (i < end) {
+        const ch = trimmed[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === inStr) inStr = null;
+        } else if (ch === '"' || ch === "'" || ch === '`') {
+          inStr = ch;
+        } else if (ch === '{' || ch === '[' || ch === '(') {
+          depth++;
+        } else if (ch === '}' || ch === ']' || ch === ')') {
+          if (depth > 0) depth--;
+        } else if (ch === ',' && depth === 0) {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+
+    i++; // skip ':'
+    while (i < end && /\s/.test(trimmed[i])) i++;
+    if (i >= end) break;
+
+    let val;
+    if (trimmed[i] === '"' || trimmed[i] === "'") {
+      const q = readQuotedString(trimmed, i);
+      val = { type: 'string', value: q.value, raw: q.raw };
+      i = q.nextIdx;
+    } else if (trimmed[i] === '{') {
+      const rawObj = extractBracketed(trimmed, i, '{', '}');
+      if (rawObj) {
+        val = { type: 'object', raw: rawObj };
+        i += rawObj.length;
+      } else {
+        break;
+      }
+    } else if (trimmed[i] === '[') {
+      const rawArr = extractBracketed(trimmed, i, '[', ']');
+      if (rawArr) {
+        val = { type: 'array', raw: rawArr };
+        i += rawArr.length;
+      } else {
+        break;
+      }
+    } else {
+      const vStart = i;
+      let inStr = null;
+      let esc = false;
+      let depth = 0;
+      while (i < end) {
+        const ch = trimmed[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === '\\') esc = true;
+          else if (ch === inStr) inStr = null;
+        } else if (ch === '"' || ch === "'" || ch === '`') {
+          inStr = ch;
+        } else if (ch === '{' || ch === '[' || ch === '(') {
+          depth++;
+        } else if (ch === '}' || ch === ']' || ch === ')') {
+          if (depth === 0) break;
+          depth--;
+        } else if (ch === ',' && depth === 0) {
+          break;
+        }
+        i++;
+      }
+      val = { type: 'primitive', raw: trimmed.slice(vStart, i).trim() };
+    }
+
+    props[key] = val;
+  }
+
+  return props;
+}
+
+function getStringProp(props, keys) {
+  for (const k of keys) {
+    const entry = props[k];
+    if (entry && entry.type === 'string') {
+      return entry.value.trim();
+    }
+  }
+  return '';
+}
+
+function parseBooleanishProp(entry) {
+  if (!entry) return false;
+  if (entry.type === 'string') {
+    return /^(?:true|1)$/i.test(entry.value.trim());
+  }
+  if (entry.type === 'primitive') {
+    return /^(?:true|!0|1)$/i.test(entry.raw.trim());
+  }
+  return false;
+}
+
+function extractHeadersObject(entry) {
+  if (!entry || entry.type !== 'object') return null;
+  const hProps = parseTopLevelKeyValues(entry.raw);
+  const out = {};
+  for (const [k, v] of Object.entries(hProps)) {
+    if (v?.type === 'string' && v.value !== '') {
+      out[k] = v.value;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function collectSubtitleCandidatesFromObject(objStr, { inSubtitleArray = false, out = [] } = {}) {
+  const props = parseTopLevelKeyValues(objStr);
+
+  if (inSubtitleArray) {
+    out.push({ props, explicit: true });
+  } else {
+    const hasUrl = Boolean(getStringProp(props, ['file', 'url', 'src', 'href']));
+    const hasLabel = Boolean(getStringProp(props, ['language', 'label', 'lang', 'srclang', 'name']));
+    if (hasUrl && hasLabel) {
+      out.push({ props, explicit: false });
+    }
+  }
+
+  for (const [key, val] of Object.entries(props)) {
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === 'streams') continue; // never scan stream objects as subtitles
+    const isSubArrKey = lowerKey === 'subtitles' || lowerKey === 'subs' || lowerKey === 'captions';
+
+    if (val?.type === 'array') {
+      const items = extractTopLevelObjects(val.raw);
+      for (const item of items) {
+        collectSubtitleCandidatesFromObject(item, {
+          inSubtitleArray: inSubtitleArray || isSubArrKey,
+          out
+        });
+      }
+    } else if (val?.type === 'object') {
+      collectSubtitleCandidatesFromObject(val.raw, {
+        inSubtitleArray: false,
+        out
+      });
+    }
+  }
+
+  return out;
+}
+
+function resolveStreamCandidateUrl(rawUrl) {
+  const u = String(rawUrl || '').trim();
+  if (!u || /^(?:data|blob|javascript):/i.test(u)) return '';
+  if (/^https?:\/\//i.test(u)) return u;
+  if (u.startsWith('//')) return `https:${u}`;
+  if (u.startsWith('/')) return `${MIRURO_BASE}${u}`;
+  return '';
+}
+
 /**
  * Parse Miruro's `tracks:[{track:"ssub",providers:[...]}]` from `/watch/<id>/x?ep=<ep>`.
  */
 export function parseMiruroWatchTracks(html, mode = 'sub') {
-  const startIdx = html.indexOf('tracks:[');
-  if (startIdx < 0) return null;
-  const endIdx = html.indexOf('],config:', startIdx);
-  const tracksStr = endIdx > startIdx ? html.slice(startIdx + 8, endIdx) : html.slice(startIdx + 8, startIdx + 90000);
+  const source = String(html || '');
+  if (!source) return null;
 
   const wantedTracks = mode === 'dub' ? ['dub'] : ['ssub', 'sub'];
-  const trackParts = tracksStr.split(/\{track:"/).slice(1);
+  const tracksRegex = /["']?tracks["']?\s*:\s*\[/g;
+  let match;
 
-  for (const wanted of wantedTracks) {
-    const trackChunk = trackParts.find(p => p.startsWith(`${wanted}"`));
-    if (!trackChunk) continue;
+  while ((match = tracksRegex.exec(source)) !== null) {
+    const openBracketIdx = match.index + match[0].lastIndexOf('[');
+    const tracksArrayStr = extractBracketed(source, openBracketIdx, '[', ']');
+    if (!tracksArrayStr) continue;
 
-    // Extract any subtitles in this track
-    const subtitles = [];
-    const subRegex = /\{[^}]*?(?:language|label):"([^"]+)"[^}]*?file:"(https?:\/\/[^"]+)"[^}]*?\}/g;
-    let sm;
-    while ((sm = subRegex.exec(trackChunk)) !== null) {
-      subtitles.push({
-        lang: sm[1],
-        url: sm[2],
-        default: /default:true/.test(sm[0])
-      });
-    }
+    const trackObjects = extractTopLevelObjects(tracksArrayStr);
+    if (trackObjects.length === 0) continue;
 
-    // Extract servers and streams
-    const serverParts = trackChunk.split(/\{server:"/).slice(1);
-    const streams = [];
-    for (const srv of serverParts) {
-      const serverName = (srv.match(/^([^"]+)"/) || [])[1] || 'Miruro';
-      const referer = (srv.match(/Referer:"([^"]*)"/) || [])[1] || `${MIRURO_BASE}/`;
-      const origin = (srv.match(/Origin:"([^"]*)"/) || [])[1] || '';
-      const streamsMatch = srv.match(/streams:\[([\s\S]*?)\]/);
-      if (!streamsMatch) continue;
+    const parsedTracks = trackObjects.map(objStr => {
+      const props = parseTopLevelKeyValues(objStr);
+      const trackName = getStringProp(props, ['track', 'type', 'kind']).toLowerCase();
+      return { objStr, props, trackName };
+    });
 
-      const streamEntries = streamsMatch[1].split(/\},\{url:"/);
-      for (let i = 0; i < streamEntries.length; i++) {
-        const entry = i === 0 ? streamEntries[i] : `{url:"${streamEntries[i]}`;
-        const urlMatch = entry.match(/url:"(https?:\/\/[^"]+)"/);
-        if (!urlMatch) continue;
-        const format = (entry.match(/format:"([^"]+)"/) || [])[1] || (urlMatch[1].includes('.m3u8') ? 'hls' : 'mp4');
-        const quality = (entry.match(/quality:"([^"]+)"/) || [])[1] || '';
-        streams.push({
-          serverName,
-          url: urlMatch[1],
-          format,
-          quality,
-          referer: referer || `${MIRURO_BASE}/`,
-          origin
+    for (const wanted of wantedTracks) {
+      const trackEntry = parsedTracks.find(t => t.trackName === wanted);
+      if (!trackEntry) continue;
+
+      const { objStr: trackObjStr, props: trackProps } = trackEntry;
+
+      // 1. Extract servers and streams (supports quoted/reordered keys & nested objects)
+      const serverObjects = [];
+      for (const containerKey of ['providers', 'servers']) {
+        if (trackProps[containerKey]?.type === 'array') {
+          serverObjects.push(...extractTopLevelObjects(trackProps[containerKey].raw));
+        }
+      }
+      if (serverObjects.length === 0 && trackProps.streams?.type === 'array') {
+        serverObjects.push(trackObjStr);
+      }
+
+      const streams = [];
+      for (const srvObjStr of serverObjects) {
+        const srvProps = parseTopLevelKeyValues(srvObjStr);
+        const serverName = getStringProp(srvProps, ['server', 'name', 'provider', 'id']) || 'Miruro';
+        const srvHeaders = extractHeadersObject(srvProps.headers) || {};
+        const referer =
+          srvHeaders.Referer ||
+          srvHeaders.referer ||
+          getStringProp(srvProps, ['Referer', 'referer']) ||
+          `${MIRURO_BASE}/`;
+        const origin =
+          srvHeaders.Origin ||
+          srvHeaders.origin ||
+          getStringProp(srvProps, ['Origin', 'origin']) ||
+          '';
+
+        if (srvProps.streams?.type !== 'array') continue;
+        const streamObjs = extractTopLevelObjects(srvProps.streams.raw);
+        for (const streamObjStr of streamObjs) {
+          const stProps = parseTopLevelKeyValues(streamObjStr);
+          const rawUrl = getStringProp(stProps, ['url', 'src', 'file', 'href']);
+          const url = resolveStreamCandidateUrl(rawUrl);
+          if (!url) continue;
+
+          const format =
+            getStringProp(stProps, ['format', 'type']) ||
+            (url.toLowerCase().includes('.m3u8') ? 'hls' : 'mp4');
+          const quality = getStringProp(stProps, ['quality', 'label', 'res', 'resolution']) || '';
+
+          streams.push({
+            serverName,
+            url,
+            format,
+            quality,
+            referer: referer || `${MIRURO_BASE}/`,
+            origin
+          });
+        }
+      }
+
+      // 2. Extract subtitle objects cleanly across key ordering, quoting, escaping & nested objects
+      const rawCandidates = collectSubtitleCandidatesFromObject(trackObjStr);
+      const subtitles = [];
+      const seenSubUrls = new Set();
+
+      for (const { props: subProps, explicit } of rawCandidates) {
+        const kind = getStringProp(subProps, ['kind']).toLowerCase();
+        const typeToken = getStringProp(subProps, ['type']).toLowerCase();
+        if (
+          ['thumbnails', 'chapters', 'metadata'].includes(kind) ||
+          ['thumbnails', 'chapters', 'metadata'].includes(typeToken)
+        ) {
+          continue;
+        }
+
+        const rawUrl = getStringProp(subProps, ['file', 'url', 'src', 'href']);
+        if (!rawUrl || /^(?:data|blob|javascript):/i.test(rawUrl)) continue;
+        if (!explicit && /\.m3u8(?:[?#]|$)/i.test(rawUrl)) continue;
+
+        const dedupeKey = rawUrl.toLowerCase();
+        if (seenSubUrls.has(dedupeKey)) continue;
+        seenSubUrls.add(dedupeKey);
+
+        const label = getStringProp(subProps, ['label', 'name']);
+        const language = getStringProp(subProps, ['language', 'lang', 'srclang', 'langCode']);
+        const format = getStringProp(subProps, ['format', 'type']);
+        const subHeaders = extractHeadersObject(subProps.headers);
+        const isDefault = parseBooleanishProp(subProps.default);
+
+        subtitles.push({
+          url: rawUrl,
+          lang: label || language || 'Subtitles',
+          label: label || '',
+          language: language || '',
+          ...(format ? { format } : {}),
+          ...(subHeaders ? { headers: subHeaders } : {}),
+          default: isDefault
         });
       }
-    }
 
-    if (streams.length > 0) {
-      return { track: wanted, streams, subtitles };
+      if (streams.length > 0) {
+        return { track: wanted, streams, subtitles };
+      }
     }
   }
 
@@ -306,9 +684,14 @@ export async function resolveMiruroStream({
     }
 
     // Prefer HLS streams first, then MP4
-    const picked = parsed.streams.find(s => s.format === 'hls') || parsed.streams[0];
+    const isHlsStream = (s) => {
+      const fmt = String(s?.format || '').toLowerCase();
+      const u = String(s?.url || '').toLowerCase();
+      return fmt === 'hls' || fmt === 'm3u8' || u.includes('.m3u8');
+    };
+    const picked = parsed.streams.find(isHlsStream) || parsed.streams[0];
     const referer = picked.referer || `${MIRURO_BASE}/`;
-    const isMp4 = picked.format !== 'hls' && !picked.url.includes('.m3u8');
+    const isMp4 = !isHlsStream(picked);
     const proxiedStreamUrl = `/api/proxy?url=${encodeURIComponent(picked.url)}&referer=${encodeURIComponent(referer)}`;
     const headers = {
       Referer: referer,
@@ -324,7 +707,7 @@ export async function resolveMiruroStream({
     });
 
     const labelOf = (sub) => `${sub.lang || ''} ${sub.label || ''} ${sub.langCode || ''}`;
-    const hasZh = baseSubs.some(s => /chinese|繁|简|簡|中文|cht|chs|\bzh\b/i.test(labelOf(s)));
+    const hasZh = baseSubs.some(s => /chinese|繁|简|簡|中文|cht|chs|\b(?:zh|chi|zho)\b/i.test(labelOf(s)));
     const finalSubs = [...baseSubs];
     if (!hasZh) {
       const baseSub = baseSubs.find(s => /eng|english|\ben\b/i.test(labelOf(s))) || baseSubs[0];
@@ -339,13 +722,14 @@ export async function resolveMiruroStream({
     }
 
     const proxiedSubtitles = buildProxiedSubtitleTracks(finalSubs);
+    const formatBadge = (picked.format || (isMp4 ? 'mp4' : 'hls')).toUpperCase();
 
     return {
       success: true,
       animeTitle: show.english || show.romaji || title,
       episode: Number(episode),
       mode: parsed.track === 'dub' ? 'dub' : 'sub',
-      serverName: `Miruro / ${picked.serverName} (ani-cli ${picked.format.toUpperCase()})`,
+      serverName: `Miruro / ${picked.serverName} (ani-cli ${formatBadge})`,
       streamUrl: picked.url,
       proxiedStreamUrl,
       isMp4,

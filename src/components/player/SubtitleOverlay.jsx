@@ -6,10 +6,12 @@
 // draws it as real DOM on top of the canvas, so subtitle styling (colour / size /
 // background) and the sync offset work in every rendering mode.
 import React, { useEffect, useRef, useState } from 'react';
+import { parseVtt } from './vttParser.js';
 
 const DEFAULT_TEXT_COLOR = '#FFFFFF';
 const DEFAULT_FONT_SIZE = 20;
 const DEFAULT_BG_OPACITY = 65;
+const vttCueCache = new Map();
 
 function clampNumber(value, fallback, min, max) {
   const num = Number(value);
@@ -32,33 +34,58 @@ export function cleanCueText(raw) {
     .trim();
 }
 
-/** Binary-searches the (time-sorted) cue list for the cue covering `time`. */
-export function findActiveCue(cues, time) {
-  if (!cues || typeof cues.length !== 'number' || cues.length === 0) return null;
-  let low = 0;
-  let high = cues.length - 1;
-  while (low <= high) {
-    const mid = (low + high) >> 1;
-    const cue = cues[mid];
-    if (!cue) return null;
-    if (time < cue.startTime) {
-      high = mid - 1;
-    } else if (time > cue.endTime) {
-      low = mid + 1;
-    } else {
-      return cue;
+/**
+ * Returns ALL cues covering `time` (`startTime <= time <= endTime`), supporting
+ * overlapping simultaneous cues and unsorted cue lists.
+ */
+export function findActiveCues(cues, time) {
+  if (!cues || typeof cues.length !== 'number' || cues.length === 0) return [];
+  const active = [];
+  for (let i = 0; i < cues.length; i++) {
+    const cue = cues[i];
+    if (!cue) continue;
+    if (
+      Number.isFinite(cue.startTime) &&
+      Number.isFinite(cue.endTime) &&
+      time >= cue.startTime &&
+      time <= cue.endTime
+    ) {
+      active.push(cue);
     }
   }
-  return null;
+  return active;
 }
 
-function findOverlayTrack(video) {
+/** Backwards-compatible single-cue helper returning the first active cue. */
+export function findActiveCue(cues, time) {
+  const active = findActiveCues(cues, time);
+  return active.length > 0 ? active[0] : null;
+}
+
+function findOverlayTrack(video, selectedTrackLabel = '') {
   if (!video || !video.textTracks || video.textTracks.length === 0) return null;
-  // The player puts the selected external track into "hidden" mode: cues exist but
-  // the browser does not paint them. That is the track this overlay mirrors.
-  for (let i = 0; i < video.textTracks.length; i++) {
-    const track = video.textTracks[i];
-    if (track && track.mode === 'hidden') return track;
+  const tracks = video.textTracks;
+  const normalizedLabel = String(selectedTrackLabel || '').trim();
+
+  if (normalizedLabel) {
+    for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i];
+      if (track && track.kind !== 'metadata' && track.mode === 'hidden' && track.label === normalizedLabel) {
+        return track;
+      }
+    }
+    for (let i = 0; i < tracks.length; i++) {
+      const track = tracks[i];
+      if (track && track.kind !== 'metadata' && track.mode !== 'disabled' && track.label === normalizedLabel) {
+        return track;
+      }
+    }
+  }
+
+  // Fallback: first non-metadata track put in "hidden" mode by the player.
+  for (let i = 0; i < tracks.length; i++) {
+    const track = tracks[i];
+    if (track && track.kind !== 'metadata' && track.mode === 'hidden') return track;
   }
   return null;
 }
@@ -66,13 +93,16 @@ function findOverlayTrack(video) {
 /**
  * @param {object} props
  * @param {React.RefObject<HTMLVideoElement>} props.videoRef
- * @param {boolean} props.active            Render cue text (false => renders nothing)
- * @param {string}  props.textColor         subtitleTextColor
- * @param {number}  props.fontSize          subtitleFontSize (px)
- * @param {number}  props.bgOpacity         subtitleBgOpacity (0-100)
- * @param {number}  props.syncOffsetMs      subtitleSyncOffsetMs (positive = later)
- * @param {string}  props.className         Extra classes on the positioning wrapper
- * @param {string}  props.bottomClassName   Tailwind bottom offset (keeps text above controls)
+ * @param {boolean} props.active               Render cue text (false => renders nothing)
+ * @param {string}  props.textColor            subtitleTextColor
+ * @param {number}  props.fontSize             subtitleFontSize (px)
+ * @param {number}  props.bgOpacity            subtitleBgOpacity (0-100)
+ * @param {number}  props.syncOffsetMs         subtitleSyncOffsetMs (positive = later)
+ * @param {string}  props.selectedTrackLabel   Selected track label for deterministic matching
+ * @param {string}  props.selectedSubtitleUrl  Direct WebVTT URL fallback when TextTrack.cues is empty
+ * @param {boolean} props.selectedIsEmbedded   Whether selected track is embedded in stream
+ * @param {string}  props.className            Extra classes on the positioning wrapper
+ * @param {string}  props.bottomClassName      Tailwind bottom offset (keeps text above controls)
  */
 export default function SubtitleOverlay({
   videoRef,
@@ -81,12 +111,16 @@ export default function SubtitleOverlay({
   fontSize = DEFAULT_FONT_SIZE,
   bgOpacity = DEFAULT_BG_OPACITY,
   syncOffsetMs = 0,
+  selectedTrackLabel = '',
+  selectedSubtitleUrl = '',
+  selectedIsEmbedded = false,
   className = '',
   bottomClassName = 'bottom-24',
   ...rest
 }) {
   const [lines, setLines] = useState([]);
   const textRef = useRef('');
+  const parsedCuesRef = useRef([]);
 
   const safeColor = /^#[0-9a-f]{3,8}$/i.test(String(textColor || '')) ? textColor : DEFAULT_TEXT_COLOR;
   const safeFontSize = clampNumber(fontSize, DEFAULT_FONT_SIZE, 10, 48);
@@ -95,6 +129,7 @@ export default function SubtitleOverlay({
 
   useEffect(() => {
     if (!active) {
+      parsedCuesRef.current = [];
       textRef.current = '';
       setLines([]);
       return;
@@ -102,6 +137,7 @@ export default function SubtitleOverlay({
 
     const video = videoRef?.current;
     if (!video) {
+      parsedCuesRef.current = [];
       textRef.current = '';
       setLines([]);
       return;
@@ -109,57 +145,162 @@ export default function SubtitleOverlay({
 
     let cancelled = false;
     let rafId = null;
+    const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const trackedListeners = new Set();
+
+    const getCueSource = () => {
+      const track = findOverlayTrack(video, selectedTrackLabel);
+      if (track && track.cues && track.cues.length > 0) {
+        return track.cues;
+      }
+      if (parsedCuesRef.current && parsedCuesRef.current.length > 0) {
+        return parsedCuesRef.current;
+      }
+      return null;
+    };
 
     const read = () => {
       if (cancelled) return;
-      const track = findOverlayTrack(video);
+      const cueSource = getCueSource();
+      let nextLines = [];
 
-      let nextText = '';
-      if (track && track.cues && track.cues.length > 0) {
+      if (cueSource && cueSource.length > 0) {
         const at = (video.currentTime || 0) - safeOffsetMs / 1000;
-        const cue = findActiveCue(track.cues, at);
-        if (cue) nextText = cleanCueText(cue.text);
+        const activeCues = findActiveCues(cueSource, at);
+        if (activeCues.length > 0) {
+          const seenCueTexts = new Set();
+          for (let i = 0; i < activeCues.length; i++) {
+            const cleaned = cleanCueText(activeCues[i]?.text);
+            if (!cleaned || seenCueTexts.has(cleaned)) continue;
+            seenCueTexts.add(cleaned);
+            const split = cleaned.split('\n').filter(line => line.trim().length > 0);
+            nextLines.push(...split);
+          }
+        }
       }
 
+      const nextText = nextLines.join('\n');
       if (nextText !== textRef.current) {
         textRef.current = nextText;
-        setLines(nextText ? nextText.split('\n').filter(line => line.trim().length > 0) : []);
+        setLines(nextLines);
       }
     };
 
-    // A frame-synced read keeps the cue glued to the playhead (timeupdate only fires
-    // ~4x/second, which visibly lags behind the video).
-    const loop = () => {
+    const stopLoop = () => {
+      if (rafId !== null) {
+        clearInterval(rafId);
+        rafId = null;
+      }
+    };
+
+    // Poll at 10Hz (100ms) while playing instead of 60/120Hz rAF; timeupdate/seeked/cuechange
+    // still trigger immediate updates so subtitle timing stays crisp at a fraction of the CPU cost.
+    const syncLoop = () => {
+      if (cancelled) return;
+      const cueSource = getCueSource();
+      if (!video.paused && !video.ended && cueSource && cueSource.length > 0) {
+        if (rafId === null) {
+          rafId = setInterval(() => {
+            if (cancelled || video.paused || video.ended) {
+              stopLoop();
+              return;
+            }
+            read();
+          }, 100);
+        }
+      } else {
+        stopLoop();
+      }
+    };
+
+    const handleTrackEvent = () => {
       read();
-      if (!cancelled) rafId = requestAnimationFrame(loop);
+      syncLoop();
+    };
+
+    const attachTrack = (track) => {
+      if (!track || trackedListeners.has(track)) return;
+      trackedListeners.add(track);
+      track.addEventListener?.('cuechange', handleTrackEvent);
+      track.addEventListener?.('load', handleTrackEvent);
+    };
+
+    const detachAllTracks = () => {
+      trackedListeners.forEach((track) => {
+        track.removeEventListener?.('cuechange', handleTrackEvent);
+        track.removeEventListener?.('load', handleTrackEvent);
+      });
+      trackedListeners.clear();
+    };
+
+    const handleAddTrack = (event) => {
+      if (event?.track) attachTrack(event.track);
+      handleTrackEvent();
+    };
+
+    const handleRemoveTrack = () => {
+      handleTrackEvent();
+    };
+
+    // Direct WebVTT fetch+parse fallback: guarantees deterministic cue rendering even if
+    // <track> takes >1.5s, hits iOS TextTrack quirks, or TextTrack.cues stays empty.
+    parsedCuesRef.current = [];
+    if (selectedSubtitleUrl && !selectedIsEmbedded) {
+      const cached = vttCueCache.get(selectedSubtitleUrl);
+      if (cached) {
+        parsedCuesRef.current = cached;
+      } else if (typeof fetch === 'function') {
+        fetch(selectedSubtitleUrl, abortController ? { signal: abortController.signal } : undefined)
+          .then(res => (res.ok ? res.text() : ''))
+          .then(text => {
+            if (cancelled || !text) return;
+            const parsed = parseVtt(text);
+            if (parsed.length > 0) {
+              if (vttCueCache.size >= 24) {
+                const oldestKey = vttCueCache.keys().next().value;
+                if (oldestKey !== undefined) vttCueCache.delete(oldestKey);
+              }
+              vttCueCache.set(selectedSubtitleUrl, parsed);
+              parsedCuesRef.current = parsed;
+              read();
+              syncLoop();
+            }
+          })
+          .catch(() => {});
+      }
+    }
+
+    const handlePlaybackEvent = () => {
+      read();
+      syncLoop();
     };
 
     read();
-    rafId = requestAnimationFrame(loop);
+    syncLoop();
 
-    const events = ['seeked', 'seeking', 'loadedmetadata', 'play', 'playing', 'pause', 'ratechange'];
-    events.forEach(name => video.addEventListener(name, read));
-    // Cue lists arrive asynchronously; re-read as soon as the track is parsed.
-    const handleTrackLoad = () => read();
+    const events = ['seeked', 'seeking', 'loadedmetadata', 'play', 'playing', 'pause', 'ended', 'ratechange', 'timeupdate'];
+    events.forEach(name => video.addEventListener(name, handlePlaybackEvent));
+
     if (video.textTracks) {
       for (let i = 0; i < video.textTracks.length; i++) {
-        video.textTracks[i]?.addEventListener?.('cuechange', read);
-        video.textTracks[i]?.addEventListener?.('load', handleTrackLoad);
+        attachTrack(video.textTracks[i]);
       }
+      video.textTracks.addEventListener?.('addtrack', handleAddTrack);
+      video.textTracks.addEventListener?.('removetrack', handleRemoveTrack);
     }
 
     return () => {
       cancelled = true;
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      events.forEach(name => video.removeEventListener(name, read));
+      stopLoop();
+      try { abortController?.abort(); } catch {}
+      events.forEach(name => video.removeEventListener(name, handlePlaybackEvent));
       if (video.textTracks) {
-        for (let i = 0; i < video.textTracks.length; i++) {
-          video.textTracks[i]?.removeEventListener?.('cuechange', read);
-          video.textTracks[i]?.removeEventListener?.('load', handleTrackLoad);
-        }
+        video.textTracks.removeEventListener?.('addtrack', handleAddTrack);
+        video.textTracks.removeEventListener?.('removetrack', handleRemoveTrack);
       }
+      detachAllTracks();
     };
-  }, [active, videoRef, safeOffsetMs]);
+  }, [active, videoRef, safeOffsetMs, selectedTrackLabel, selectedSubtitleUrl, selectedIsEmbedded]);
 
   if (!active || lines.length === 0) return null;
 

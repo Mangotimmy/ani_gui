@@ -3,10 +3,41 @@ import fs from 'fs';
 import { Readable } from 'stream';
 import { mediaCache } from './mediaCache.js';
 import { prefetchFromPlaylistText } from './segmentPrefetcher.js';
-import { convertSubtitleToVtt, detectSubtitleFormat, ensureWebVtt } from './localSubtitleService.js';
+import { convertSubtitleToVtt, detectSubtitleFormat } from './localSubtitleService.js';
 
 const DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const DEFAULT_REFERER = 'https://zokoanime.video/';
+const SUBTITLE_EXT_RE = /\.(?:vtt|webvtt|srt|ass|ssa)$/i;
+const SUBTITLE_CT_RE = /(?:text\/vtt|webvtt|subrip|x-subrip|\/srt\b|\/ass\b|\/ssa\b)/i;
+
+export function setProxyCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+  res.setHeader(
+    'Access-Control-Expose-Headers',
+    'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Cache-Status, X-Subtitle-Format, X-Subtitle-Convert'
+  );
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+}
+
+function getUrlPathnameLower(rawUrl) {
+  try {
+    return new URL(String(rawUrl)).pathname.toLowerCase();
+  } catch {
+    return String(rawUrl || '').toLowerCase().split(/[?#]/)[0];
+  }
+}
+
+function isSubtitleOnlyPlaylist(text) {
+  const lines = String(text || '').split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  if (lines.some(l => l.startsWith('#EXT-X-STREAM-INF'))) return false;
+  const mediaUris = lines.filter(l => !l.startsWith('#'));
+  if (mediaUris.length === 0) {
+    return lines.some(l => l.startsWith('#EXT-X-MEDIA') && /TYPE=SUBTITLES/i.test(l));
+  }
+  return mediaUris.every(u => SUBTITLE_EXT_RE.test(getUrlPathnameLower(u)));
+}
 
 /**
  * Rewrites an M3U8 playlist so all child playlists, video segments,
@@ -22,6 +53,9 @@ function rewriteM3U8(content, baseUrl, referer, cookies = '') {
     // Rewrite tag attributes containing URI="..."
     if (trimmed.startsWith('#')) {
       return trimmed.replace(/URI="([^"]+)"/g, (match, uri) => {
+        if (/^(?:data|blob):/i.test(uri) || uri.startsWith('/api/proxy?')) {
+          return match;
+        }
         try {
           const resolvedUri = new URL(uri, baseUrl).href;
           const proxyUri = `/api/proxy?url=${encodeURIComponent(resolvedUri)}&referer=${encodeURIComponent(referer)}${cookieParam}`;
@@ -30,6 +64,10 @@ function rewriteM3U8(content, baseUrl, referer, cookies = '') {
           return match;
         }
       });
+    }
+
+    if (/^(?:data|blob):/i.test(trimmed) || trimmed.startsWith('/api/proxy?')) {
+      return line;
     }
 
     // Playlist or segment URI line
@@ -46,33 +84,44 @@ function rewriteM3U8(content, baseUrl, referer, cookies = '') {
 
 /**
  * Express handler for /api/proxy
- * Proxies M3U8 playlists, TS segments (.ts / .ts.jpg), and VTT subtitles with Disk Caching.
+ * Proxies M3U8 playlists, TS segments (.ts / .ts.jpg), and VTT/SRT/ASS subtitles with Disk Caching.
  */
 export async function handleProxyStream(req, res) {
-  const targetUrl = req.query.url;
+  setProxyCorsHeaders(res);
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  const rawTargetUrl = req.query.url;
   const referer = req.query.referer || DEFAULT_REFERER;
 
-  if (!targetUrl) {
+  if (!rawTargetUrl) {
     return res.status(400).json({ error: 'Missing "url" query parameter' });
   }
 
+  let parsedTargetUrl;
   try {
-    const isM3U8Url = targetUrl.toLowerCase().includes('.m3u8');
-    const isVttUrl = targetUrl.toLowerCase().includes('.vtt');
-    const isVideoSegment = targetUrl.includes('.ts') || 
-                           targetUrl.includes('.jpg') || 
-                           targetUrl.includes('.mp4') || 
-                           targetUrl.includes('.m4s');
+    parsedTargetUrl = new URL(String(rawTargetUrl).trim());
+  } catch {
+    return res.status(400).json({ error: 'Invalid "url" query parameter' });
+  }
+  if (parsedTargetUrl.protocol !== 'http:' && parsedTargetUrl.protocol !== 'https:') {
+    return res.status(400).json({ error: 'Only http(s) URLs are allowed' });
+  }
+  const targetUrl = parsedTargetUrl.href;
+
+  try {
+    const targetPathname = getUrlPathnameLower(targetUrl);
+    const isM3U8Url = /\.m3u8$/i.test(targetPathname);
+    const isSubtitleUrl = SUBTITLE_EXT_RE.test(targetPathname);
+    const isVideoSegment = /\.(?:ts|jpe?g|mp4|m4s|m4v|aac|m4a)$/i.test(targetPathname);
 
     // 1. Check Disk Cache for Video Segments (Instant HIT)
-    if (isVideoSegment && !isM3U8Url && !isVttUrl) {
+    if (isVideoSegment && !isM3U8Url && !isSubtitleUrl) {
       const cached = mediaCache.getSegment(targetUrl);
       if (cached) {
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
-        res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, X-Cache-Status');
-        const isFmp4 = targetUrl.includes('.mp4') || targetUrl.includes('.m4s');
+        const isFmp4 = /\.(?:mp4|m4s|m4v)$/i.test(targetPathname);
         res.setHeader('Content-Type', isFmp4 ? 'video/mp4' : 'video/mp2t');
         res.setHeader('Accept-Ranges', 'bytes');
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -84,22 +133,49 @@ export async function handleProxyStream(req, res) {
         }
 
         if (req.headers.range) {
-          const parts = String(req.headers.range).replace(/bytes=/, '').split('-');
-          const start = Math.max(0, parseInt(parts[0], 10) || 0);
-          let end = parts[1] ? parseInt(parts[1], 10) : cached.size - 1;
-          if (!Number.isFinite(end) || end >= cached.size) end = cached.size - 1;
-          if (start >= cached.size) {
+          const m = String(req.headers.range).trim().match(/^bytes=(\d*)-(\d*)$/i);
+          if (!m || (!m[1] && !m[2])) {
             res.status(416).setHeader('Content-Range', `bytes */${cached.size}`);
             return res.end();
           }
+          let start, end;
+          if (m[1] === '') {
+            const suffix = Number(m[2]);
+            if (!Number.isFinite(suffix) || suffix <= 0 || cached.size === 0) {
+              res.status(416).setHeader('Content-Range', `bytes */${cached.size}`);
+              return res.end();
+            }
+            start = Math.max(0, cached.size - suffix);
+            end = cached.size - 1;
+          } else {
+            start = Number(m[1]);
+            end = m[2] === '' ? cached.size - 1 : Number(m[2]);
+          }
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= cached.size || end < start) {
+            res.status(416).setHeader('Content-Range', `bytes */${cached.size}`);
+            return res.end();
+          }
+          end = Math.min(end, cached.size - 1);
           res.status(206);
           res.setHeader('Content-Range', `bytes ${start}-${end}/${cached.size}`);
           res.setHeader('Content-Length', end - start + 1);
-          return fs.createReadStream(cached.filePath, { start, end }).pipe(res);
+          const stream = fs.createReadStream(cached.filePath, { start, end });
+          req.on('close', () => stream.destroy());
+          stream.on('error', () => {
+            if (!res.headersSent) res.status(500).end();
+            else res.end();
+          });
+          return stream.pipe(res);
         } else {
           res.status(200);
           res.setHeader('Content-Length', cached.size);
-          return fs.createReadStream(cached.filePath).pipe(res);
+          const stream = fs.createReadStream(cached.filePath);
+          req.on('close', () => stream.destroy());
+          stream.on('error', () => {
+            if (!res.headersSent) res.status(500).end();
+            else res.end();
+          });
+          return stream.pipe(res);
         }
       }
     }
@@ -121,7 +197,7 @@ export async function handleProxyStream(req, res) {
       headers['Cookie'] = req.query.cookies;
     }
 
-    if (req.headers.range) {
+    if (req.headers.range && !isM3U8Url && !isSubtitleUrl) {
       headers['Range'] = req.headers.range;
     }
 
@@ -131,26 +207,22 @@ export async function handleProxyStream(req, res) {
     });
 
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
+      try { await upstreamRes.body?.cancel?.(); } catch {}
       console.warn(`[Proxy] Upstream error ${upstreamRes.status} for ${targetUrl}`);
       return res.status(upstreamRes.status).send(`Upstream returned ${upstreamRes.status}`);
     }
 
     const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
     const effectiveUrl = upstreamRes.url || targetUrl;
+    const effectivePathname = getUrlPathnameLower(effectiveUrl);
     const isM3U8 = isM3U8Url ||
-                   effectiveUrl.toLowerCase().includes('.m3u8') ||
+                   /\.m3u8$/i.test(effectivePathname) ||
                    contentType.includes('mpegurl') ||
                    contentType.includes('application/x-mpegurl');
 
-    const isVtt = isVttUrl ||
-                  effectiveUrl.toLowerCase().includes('.vtt') ||
-                  contentType.includes('text/vtt');
-
-    // Enable CORS for all proxied assets
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
-    res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges');
+    let isSubtitle = isSubtitleUrl ||
+                     SUBTITLE_EXT_RE.test(effectivePathname) ||
+                     SUBTITLE_CT_RE.test(contentType);
 
     // 1. M3U8 Playlist
     if (isM3U8) {
@@ -161,43 +233,83 @@ export async function handleProxyStream(req, res) {
       // Warm the disk cache ahead of the player: the first segments of the selected
       // variant are downloaded in the background while the browser parses the playlist,
       // which removes the cold-start stall on every episode/seek.
-      if (!req.query.noPrecache) {
-        const cookies = req.query.cookies ? String(req.query.cookies) : undefined;
+      // Never prefetch subtitle-only playlists into the video segment cache.
+      if (!req.query.noPrecache && !isSubtitleOnlyPlaylist(text)) {
+        const prefetchCookies = req.query.cookies ? String(req.query.cookies) : undefined;
         const prefetchLimit = Math.max(1, Math.min(Number(process.env.ANIFLIX_PREFETCH_SEGMENTS || 6), 20));
         setTimeout(() => {
-          prefetchFromPlaylistText(text, effectiveUrl, { referer, cookies, limit: prefetchLimit }).catch(() => {});
+          prefetchFromPlaylistText(text, effectiveUrl, { referer, cookies: prefetchCookies, limit: prefetchLimit }).catch(() => {});
         }, 0);
       }
 
       res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (req.method === 'HEAD') {
+        res.setHeader('Content-Length', Buffer.byteLength(rewritten, 'utf8'));
+        return res.status(upstreamRes.status).end();
+      }
       return res.status(upstreamRes.status).send(rewritten);
     }
 
-    // 2. VTT Subtitles
-    // `convert=to-trad|to-simp` is appended by the player when the user enabled the
-    // automatic Traditional/Simplified conversion, so the same /api/proxy URL that
-    // already carries the Referer can also deliver the converted text.
-    if (isVtt) {
-      const text = await upstreamRes.text();
-      const convert = normalizeSubtitleConvertMode(req.query.convert);
-      if (convert) {
-        const body = await applySubtitleScriptConversion(ensureWebVtt(text), convert);
-        res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
-        res.setHeader('X-Subtitle-Format', 'vtt');
-        res.setHeader('X-Subtitle-Convert', convert);
-        res.setHeader('Cache-Control', 'public, max-age=3600');
-        return res.status(upstreamRes.status).send(body);
+    // Sniff text/plain responses (e.g. extensionless HLS subtitle segments)
+    let bufferedRaw = null;
+    let sniffedDecoded = null;
+    let sniffedFormat = '';
+    if (!isSubtitle && !isVideoSegment && contentType.includes('text/plain')) {
+      bufferedRaw = Buffer.from(await upstreamRes.arrayBuffer());
+      sniffedDecoded = decodeSubtitleBuffer(bufferedRaw, contentType);
+      sniffedFormat = detectSubtitleFormat({ content: sniffedDecoded, url: effectiveUrl, contentType });
+      if (sniffedFormat !== 'unknown') {
+        isSubtitle = true;
       }
-      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
-      res.setHeader('Cache-Control', 'public, max-age=3600');
-      return res.status(upstreamRes.status).send(text);
     }
 
-    // 3. Video Segments (MPEG-TS, MP4, etc.)
-    if (targetUrl.includes('.mp4') || contentType.includes('video/mp4') || contentType.includes('mp4')) {
+    // 2. WebVTT / SRT / ASS Subtitles
+    // Always decode & normalize to valid WebVTT (even when `convert` is unset), and
+    // optionally apply Traditional/Simplified OpenCC conversion when `convert=to-trad|to-simp`.
+    if (isSubtitle) {
+      const buffer = bufferedRaw || Buffer.from(await upstreamRes.arrayBuffer());
+      const decoded = sniffedDecoded !== null ? sniffedDecoded : decodeSubtitleBuffer(buffer, contentType);
+      const sourceFormat = sniffedFormat && sniffedFormat !== 'unknown'
+        ? sniffedFormat
+        : detectSubtitleFormat({ content: decoded, url: effectiveUrl, contentType });
+      let body = convertSubtitleToVtt(decoded, sourceFormat);
+      const convert = normalizeSubtitleConvertMode(req.query.convert);
+      if (convert) {
+        body = await applySubtitleScriptConversion(body, convert);
+        res.setHeader('X-Subtitle-Convert', convert);
+      }
+      res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
+      res.setHeader('X-Subtitle-Format', sourceFormat);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Content-Length', Buffer.byteLength(body, 'utf8'));
+      if (req.method === 'HEAD') {
+        return res.status(upstreamRes.status).end();
+      }
+      return res.status(upstreamRes.status).send(body);
+    }
+
+    // Plain text that was buffered for sniffing but is not a subtitle
+    if (bufferedRaw !== null) {
+      res.setHeader('Content-Type', contentType || 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.setHeader('Content-Length', bufferedRaw.length);
+      if (req.method === 'HEAD') {
+        return res.status(upstreamRes.status).end();
+      }
+      return res.status(upstreamRes.status).send(bufferedRaw);
+    }
+
+    // 3. Video Segments (MPEG-TS, MP4, fMP4, keys, etc.)
+    const isMp4Ext = /\.(?:mp4|m4s|m4v)$/i.test(effectivePathname) || /\.(?:mp4|m4s|m4v)$/i.test(targetPathname);
+    const isKeyExt = /\.key$/i.test(effectivePathname) || /\.key$/i.test(targetPathname);
+    const isTsExt = /\.(?:ts|jpe?g)$/i.test(effectivePathname) || /\.(?:ts|jpe?g)$/i.test(targetPathname);
+
+    if (isMp4Ext || contentType.includes('video/mp4') || contentType.includes('mp4')) {
       res.setHeader('Content-Type', 'video/mp4');
-    } else if (targetUrl.includes('.ts') || targetUrl.includes('.jpg') || contentType.includes('video') || contentType.includes('octet-stream')) {
+    } else if (isKeyExt) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+    } else if (isTsExt || contentType.includes('video') || (isVideoSegment && contentType.includes('octet-stream'))) {
       res.setHeader('Content-Type', 'video/mp2t');
     } else {
       res.setHeader('Content-Type', contentType || 'application/octet-stream');
@@ -216,7 +328,7 @@ export async function handleProxyStream(req, res) {
 
     // Stream and cache segment simultaneously (only cache complete 200 OK responses, not 206 Partial Content)
     if (req.method === 'HEAD') {
-      req.on('close', () => { try { upstreamRes.body?.cancel?.(); } catch {} });
+      try { upstreamRes.body?.cancel?.(); } catch {}
       return res.end();
     }
 
@@ -226,7 +338,7 @@ export async function handleProxyStream(req, res) {
     const upstreamLength = Number(contentLength || 0);
     const tooLargeToCache = upstreamLength > mediaCache.maxSingleFileBytes;
     const shouldCache = upstreamRes.status === 200 && !req.headers.range &&
-                        !targetUrl.includes('.m3u8') && !targetUrl.includes('.vtt') && !tooLargeToCache;
+                        !isM3U8 && !isSubtitle && !isKeyExt && !tooLargeToCache;
 
     if (shouldCache) {
       const cacheFilePath = mediaCache.getSegmentPath(targetUrl);
@@ -294,10 +406,26 @@ export async function handleProxyStream(req, res) {
  * High-performance image and thumbnail proxy with 30-day disk caching.
  */
 export async function handleProxyImage(req, res) {
+  setProxyCorsHeaders(res);
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
   const targetUrl = req.query.url;
   const requestedFormat = (req.query.format || '').toLowerCase().trim(); // 'avif', 'webp', 'jpg', 'jpeg'
   if (!targetUrl) {
     return res.status(400).json({ error: 'Missing "url" query parameter' });
+  }
+
+  let parsedImageUrl;
+  try {
+    parsedImageUrl = new URL(String(targetUrl).trim());
+  } catch {
+    return res.status(400).json({ error: 'Invalid "url" query parameter' });
+  }
+  if (parsedImageUrl.protocol !== 'http:' && parsedImageUrl.protocol !== 'https:') {
+    return res.status(400).json({ error: 'Only http(s) URLs are allowed' });
   }
 
   try {
@@ -323,11 +451,11 @@ export async function handleProxyImage(req, res) {
     // 2. Check disk cache with format distinction
     const cached = mediaCache.getImage(targetUrl, requestedFormat);
     if (cached) {
-      res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Content-Type', cached.contentType);
       res.setHeader('Content-Length', cached.size);
       res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
       res.setHeader('X-Cache-Status', 'HIT');
+      if (req.method === 'HEAD') return res.status(200).end();
       return fs.createReadStream(cached.filePath).pipe(res);
     }
 
@@ -351,6 +479,7 @@ export async function handleProxyImage(req, res) {
     }
 
     if (!upstreamRes.ok) {
+      try { await upstreamRes.body?.cancel?.(); } catch {}
       return res.status(upstreamRes.status).send('Image fetch failed');
     }
 
@@ -365,11 +494,15 @@ export async function handleProxyImage(req, res) {
 
     const upstreamLength = Number(upstreamRes.headers.get('content-length') || 0);
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Content-Type', contentType);
     res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
     res.setHeader('X-Cache-Status', 'MISS');
     if (upstreamLength > 0) res.setHeader('Content-Length', upstreamLength);
+
+    if (req.method === 'HEAD') {
+      try { upstreamRes.body?.cancel?.(); } catch {}
+      return res.status(200).end();
+    }
 
     if (!upstreamRes.body) return res.end();
 
@@ -455,6 +588,7 @@ function setSubtitleCorsHeaders(res) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
   res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type, X-Subtitle-Format, X-Subtitle-Convert');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
 }
 
 function subtitleProxyError(message, statusCode = 400) {
@@ -544,7 +678,7 @@ function assertPublicSubtitleTarget(rawUrl) {
   return url;
 }
 
-function decodeSubtitleBuffer(buffer, contentType = '') {
+export function decodeSubtitleBuffer(buffer, contentType = '') {
   const charsetMatch = String(contentType || '').match(/charset=([^;]+)/i);
   const declaredCharset = (charsetMatch?.[1] || '').trim().toLowerCase().replace(/["']/g, '');
   if (declaredCharset && declaredCharset !== 'utf-8' && declaredCharset !== 'utf8') {
@@ -593,7 +727,11 @@ async function fetchSubtitleText(rawUrl, { referer = '', cookies = '', maxBytes 
     }
     if (cookies) headers.Cookie = cookies;
 
-    response = await fetch(current.href, { headers, redirect: 'manual' });
+    response = await fetch(current.href, {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15000)
+    });
 
     const isRedirect = [301, 302, 303, 307, 308].includes(response.status);
     if (!isRedirect) break;
@@ -741,7 +879,11 @@ export async function handleSubtitleProxy(req, res) {
     }
 
     const { text, contentType, finalUrl } = await fetchSubtitleText(validated.href, { referer, cookies });
-    const sourceFormat = detectSubtitleFormat({ content: text, url: finalUrl, contentType });
+    const hintFormat = req.query.format ? String(req.query.format).trim().replace(/^\./, '') : '';
+    let sourceFormat = detectSubtitleFormat({ content: text, url: finalUrl, contentType });
+    if (sourceFormat === 'unknown' && hintFormat) {
+      sourceFormat = detectSubtitleFormat({ content: text, url: `subtitle.${hintFormat}` });
+    }
     let body = convertSubtitleToVtt(text, sourceFormat);
     if (convert) body = await applySubtitleScriptConversion(body, convert);
 

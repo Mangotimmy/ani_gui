@@ -138,26 +138,65 @@ function getBackendLogPath() {
   return path.join(getUserDataDir(), 'backend.log');
 }
 
-/** Persist worker output so a packaged startup failure is diagnosable without a console. */
-function appendBackendLog(channel, text) {
+let backendLogQueue = [];
+let backendLogFlushTimer = null;
+let backendLogFlushing = false;
+let backendLogDirEnsured = false;
+let backendLogWritesSinceRotateCheck = 0;
+
+async function flushBackendLogQueue() {
+  if (backendLogFlushing || backendLogQueue.length === 0) return;
+  backendLogFlushing = true;
   const logPath = getBackendLogPath();
+  const batch = backendLogQueue.splice(0, backendLogQueue.length).join('');
   try {
-    fs.mkdirSync(path.dirname(logPath), { recursive: true });
-    try {
-      const stat = fs.statSync(logPath);
-      if (stat.size > BACKEND_LOG_MAX_BYTES) {
-        const rotated = `${logPath}.old`;
-        try { fs.rmSync(rotated, { force: true }); } catch {}
-        fs.renameSync(logPath, rotated);
-      }
-    } catch {
-      // log file does not exist yet
+    if (!backendLogDirEnsured) {
+      await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
+      backendLogDirEnsured = true;
     }
-    const line = String(text || '').replace(/\s+$/, '');
-    if (!line) return;
-    fs.appendFileSync(logPath, `[${new Date().toISOString()}] [${channel}] ${line}\n`, 'utf8');
+    backendLogWritesSinceRotateCheck += 1;
+    if (backendLogWritesSinceRotateCheck >= 25) {
+      backendLogWritesSinceRotateCheck = 0;
+      try {
+        const stat = await fs.promises.stat(logPath);
+        if (stat.size > BACKEND_LOG_MAX_BYTES) {
+          const rotated = `${logPath}.old`;
+          try { await fs.promises.rm(rotated, { force: true }); } catch {}
+          await fs.promises.rename(logPath, rotated);
+        }
+      } catch {
+        // log file does not exist yet
+      }
+    }
+    await fs.promises.appendFile(logPath, batch, 'utf8');
   } catch {
     // diagnostics must never break startup
+  } finally {
+    backendLogFlushing = false;
+    if (backendLogQueue.length > 0 && !backendLogFlushTimer) {
+      backendLogFlushTimer = setTimeout(() => {
+        backendLogFlushTimer = null;
+        flushBackendLogQueue();
+      }, 100);
+      if (backendLogFlushTimer.unref) backendLogFlushTimer.unref();
+    }
+  }
+}
+
+/** Persist worker output asynchronously so log bursts never block the Electron UI thread. */
+function appendBackendLog(channel, text) {
+  const line = String(text || '').replace(/\s+$/, '');
+  if (!line) return;
+  backendLogQueue.push(`[${new Date().toISOString()}] [${channel}] ${line}\n`);
+  if (backendLogQueue.length > 400) {
+    backendLogQueue.splice(0, backendLogQueue.length - 400);
+  }
+  if (!backendLogFlushTimer) {
+    backendLogFlushTimer = setTimeout(() => {
+      backendLogFlushTimer = null;
+      flushBackendLogQueue();
+    }, 120);
+    if (backendLogFlushTimer.unref) backendLogFlushTimer.unref();
   }
 }
 
@@ -252,32 +291,55 @@ let legacySettings = { ...LEGACY_DEFAULTS, ...rawSettings };
 // --- Chromium switches (must be applied before app.whenReady()) --------------------
 function configureCommandLine() {
   const legacyGpuProfile = String(legacySettings.gpuProfile || 'igpu');
+  const hwDecodeEnabled = appSettings.hardwareVideoDecode !== false;
+
+  // Trim idle Chromium background subsystems to cut RAM & background wakeups.
+  app.commandLine.appendSwitch('disable-background-networking');
+  app.commandLine.appendSwitch('disable-component-update');
+  app.commandLine.appendSwitch('disable-domain-reliability');
 
   if (legacyGpuProfile === 'software') {
     // Pure CPU compatibility mode.
     app.commandLine.appendSwitch('disable-gpu');
     app.commandLine.appendSwitch('disable-gpu-compositing');
+    app.commandLine.appendSwitch('disable-accelerated-video-decode');
   } else {
+    // Differentiate low-power iGPU vs high-performance discrete GPU profiles.
+    if (legacyGpuProfile === 'igpu') {
+      app.commandLine.appendSwitch('force_low_power_gpu');
+    } else if (legacyGpuProfile === 'standard') {
+      app.commandLine.appendSwitch('force_high_performance_gpu');
+      if (process.platform === 'win32') {
+        app.commandLine.appendSwitch('use-angle', 'd3d11');
+      }
+    }
+
     if (appSettings.gpuRasterization) {
       app.commandLine.appendSwitch('enable-gpu-rasterization');
     } else {
       app.commandLine.appendSwitch('disable-gpu-rasterization');
     }
-    app.commandLine.appendSwitch('enable-zero-copy');
     app.commandLine.appendSwitch('ignore-gpu-blocklist');
-    // DirectComposition overlays pass decoded video frames straight to DWM overlay planes
-    // without 3D shaders (Windows only).
-    if (process.platform === 'win32') {
-      app.commandLine.appendSwitch('enable-direct-composition-video-overlays');
-    }
 
-    const enabledFeatures = ['VaapiVideoDecoder'];
-    if (appSettings.hardwareVideoDecode) {
-      enabledFeatures.push('PlatformHEVCDecoderSupport');
+    const enabledFeatures = [];
+    if (hwDecodeEnabled) {
+      app.commandLine.appendSwitch('enable-zero-copy');
+      // DirectComposition overlays pass decoded video frames straight to DWM overlay planes
+      // without 3D shaders (Windows only).
+      if (process.platform === 'win32') {
+        app.commandLine.appendSwitch('enable-direct-composition-video-overlays');
+        enabledFeatures.push('D3D11VideoDecoder', 'PlatformHEVCDecoderSupport');
+      } else if (process.platform === 'linux') {
+        enabledFeatures.push('VaapiVideoDecoder');
+      } else if (process.platform === 'darwin') {
+        enabledFeatures.push('PlatformHEVCDecoderSupport');
+      }
     } else {
       app.commandLine.appendSwitch('disable-accelerated-video-decode');
     }
-    app.commandLine.appendSwitch('enable-features', enabledFeatures.join(','));
+    if (enabledFeatures.length > 0) {
+      app.commandLine.appendSwitch('enable-features', enabledFeatures.join(','));
+    }
 
     // Intel VpSuperResolution spikes the iGPU 3D engine; only leave it available when the
     // FSR-style upscaling path is actually enabled.
@@ -1113,12 +1175,19 @@ function applySettingsPatch(patch) {
   if (changed.includes('autoLaunchAtLogin')) {
     applyAutoLaunch(appSettings.autoLaunchAtLogin);
   }
+  if (changed.some(k => k === 'proxyMode' || k === 'customProxyUrl' || k === 'enableDohDns')) {
+    applyChromiumNetworkSettings();
+  }
   if (tray) updateTrayMenu();
+
+  const restartKeys = changed.filter(
+    key => RESTART_REQUIRED_KEYS.includes(key) || key === 'gpuProfile'
+  );
 
   return {
     settings: getSettingsSnapshot(),
     changed,
-    restartRequired: changed.filter(key => RESTART_REQUIRED_KEYS.includes(key)),
+    restartRequired: restartKeys,
     persisted
   };
 }
@@ -1140,12 +1209,15 @@ function resetSettings(keys) {
   legacySettings = { ...LEGACY_DEFAULTS, ...currentRaw };
 
   applyAutoLaunch(appSettings.autoLaunchAtLogin);
+  applyChromiumNetworkSettings();
   if (tray) updateTrayMenu();
 
   return {
     settings: getSettingsSnapshot(),
     changed: managedReset,
-    restartRequired: managedReset.filter(key => RESTART_REQUIRED_KEYS.includes(key)),
+    restartRequired: managedReset.filter(
+      key => RESTART_REQUIRED_KEYS.includes(key) || key === 'gpuProfile'
+    ),
     persisted
   };
 }
@@ -1363,6 +1435,70 @@ ipcMain.handle('desktop:get-auto-launch', () => ({
   enabled: Boolean(appSettings.autoLaunchAtLogin)
 }));
 
+ipcMain.handle('desktop:get-gpu-status', () => {
+  try {
+    const features = typeof app.getGPUFeatureStatus === 'function' ? app.getGPUFeatureStatus() : {};
+    const decodeRaw = String(features.video_decode || 'unknown');
+    const compositingRaw = String(features.gpu_compositing || 'unknown');
+    const webgl2Raw = String(features.webgl2 || 'unknown');
+    const hwDecodeActive = /enabled/i.test(decodeRaw) && !/disabled|unavailable/i.test(decodeRaw);
+    return {
+      success: true,
+      gpuProfile: String(legacySettings.gpuProfile || 'igpu'),
+      hardwareVideoDecodeSetting: appSettings.hardwareVideoDecode !== false,
+      gpuRasterizationSetting: appSettings.gpuRasterization !== false,
+      hwDecodeActive,
+      features: {
+        video_decode: decodeRaw,
+        gpu_compositing: compositingRaw,
+        webgl2: webgl2Raw,
+        rasterization: String(features.rasterization || 'unknown')
+      }
+    };
+  } catch (err) {
+    return {
+      success: false,
+      gpuProfile: String(legacySettings.gpuProfile || 'igpu'),
+      hwDecodeActive: false,
+      error: err?.message || String(err)
+    };
+  }
+});
+
+/** Apply proxyMode / customProxyUrl & enableDohDns to Chromium's live network stack. */
+function applyChromiumNetworkSettings() {
+  try {
+    if (app.isReady() && session?.defaultSession?.setProxy) {
+      const mode = String(appSettings.proxyMode || 'system');
+      const customUrl = String(appSettings.customProxyUrl || '').trim();
+      let proxyConfig = { mode: 'system' };
+      if (mode === 'direct') {
+        proxyConfig = { mode: 'direct' };
+      } else if (mode === 'custom' && customUrl) {
+        proxyConfig = {
+          mode: 'fixed_servers',
+          proxyRules: customUrl,
+          proxyBypassRules: '127.0.0.1,localhost,<local>'
+        };
+      }
+      session.defaultSession.setProxy(proxyConfig).catch((err) => {
+        console.warn('Could not apply Chromium session proxy:', err?.message || err);
+      });
+    }
+  } catch (err) {
+    console.warn('Could not configure Chromium proxy:', err?.message || err);
+  }
+  try {
+    if (app.isReady() && typeof app.configureHostResolver === 'function') {
+      app.configureHostResolver({
+        secureDnsMode: appSettings.enableDohDns === false ? 'off' : 'automatic'
+      });
+    }
+  } catch (err) {
+    console.warn('Could not configure Chromium DoH resolver:', err?.message || err);
+  }
+}
+
 function getRuntimeInfo() {
   const usingRemote = Boolean(process.env.ANIFLIX_SERVER_URL);
   const backendMode = usingRemote
@@ -1455,6 +1591,8 @@ function createWindow(options = {}) {
       preload: path.join(__dirname, 'preload.cjs'),
       nodeIntegration: false,
       contextIsolation: true,
+      spellcheck: false,
+      v8CacheOptions: 'bypassHeatCheck',
       backgroundThrottling: appSettings.compactRamMode !== false,
       webSecurity: false // allow streaming m3u8 playlists without CORS issues
     }
@@ -1510,6 +1648,18 @@ function createWindow(options = {}) {
     } else if (win.isVisible()) {
       sendToRenderer('desktop:window-shown');
     }
+  });
+
+  win.on('minimize', () => {
+    sendToRenderer('desktop:window-hidden');
+  });
+
+  win.on('restore', () => {
+    sendToRenderer('desktop:window-shown');
+  });
+
+  win.on('show', () => {
+    sendToRenderer('desktop:window-shown');
   });
 
   win.on('close', (event) => {
@@ -1641,6 +1791,7 @@ app.whenReady().then(async () => {
     });
 
     applyAutoLaunch(appSettings.autoLaunchAtLogin);
+    applyChromiumNetworkSettings();
     createTray();
 
     const startHidden = process.argv.includes('--autostart') || appSettings.startMinimizedToTray === true;

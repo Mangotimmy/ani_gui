@@ -44,15 +44,22 @@ function Navbar({
   onSelectLang = () => {},
   t = (k) => k,
   theme = 'dark',
-  onToggleTheme = () => {}
+  onToggleTheme = () => {},
+  enableBackdropBlur = false
 }) {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
   const [showLangMenu, setShowLangMenu] = useState(false);
   const [showDiscoverMenu, setShowDiscoverMenu] = useState(false);
   const [showMobileMenu, setShowMobileMenu] = useState(false);
+  const headerRef = useRef(null);
+  const lastScrolledRef = useRef(false);
   const langContainerRef = useRef(null);
   const discoverContainerRef = useRef(null);
+  const discoverHoverTimerRef = useRef(null);
+  const langHoverTimerRef = useRef(null);
+  const searchHoverTimerRef = useRef(null);
+  const searchInputRef = useRef(null);
   const [searchHistory, setSearchHistory] = useState(() => {
     try {
       const saved = localStorage.getItem('aniflix_search_history');
@@ -152,10 +159,60 @@ function Navbar({
   }, []);
 
   useEffect(() => {
-    const handleScroll = () => {
-      setIsScrolled(window.scrollY > 25);
+    const el = headerRef.current;
+    if (!el || typeof document === 'undefined') return undefined;
+    const updateHeight = () => {
+      const rect = el.getBoundingClientRect();
+      const h = Math.ceil(el.offsetHeight || rect.height || 64);
+      const bottom = Math.ceil(rect.bottom || h);
+      if (h > 0) {
+        document.documentElement.style.setProperty('--navbar-h', `${h}px`);
+      }
+      if (bottom > 0) {
+        document.documentElement.style.setProperty('--chrome-top-h', `${bottom}px`);
+      }
     };
-    window.addEventListener('scroll', handleScroll);
+    updateHeight();
+    const rafId = requestAnimationFrame(updateHeight);
+    const fontsReady = document.fonts?.ready;
+    if (fontsReady && typeof fontsReady.then === 'function') {
+      fontsReady.then(updateHeight).catch(() => {});
+    }
+    window.addEventListener('resize', updateHeight, { passive: true });
+    window.visualViewport?.addEventListener?.('resize', updateHeight, { passive: true });
+    const unsubZoom = typeof window !== 'undefined' && window.aniflixDesktop?.onZoomChange
+      ? window.aniflixDesktop.onZoomChange(() => requestAnimationFrame(updateHeight))
+      : null;
+    let observer = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(updateHeight);
+      observer.observe(el);
+    }
+    return () => {
+      cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', updateHeight);
+      window.visualViewport?.removeEventListener?.('resize', updateHeight);
+      try { unsubZoom?.(); } catch {}
+      try { observer?.disconnect(); } catch {}
+    };
+  }, []);
+
+  useEffect(() => () => {
+    clearTimeout(discoverHoverTimerRef.current);
+    clearTimeout(langHoverTimerRef.current);
+    clearTimeout(searchHoverTimerRef.current);
+  }, []);
+
+  useEffect(() => {
+    const handleScroll = () => {
+      const next = window.scrollY > 25;
+      if (next !== lastScrolledRef.current) {
+        lastScrolledRef.current = next;
+        setIsScrolled(next);
+      }
+    };
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
@@ -297,11 +354,21 @@ function Navbar({
     <div role="status" aria-live="polite" className="sr-only">
       {liveAnnouncement}
     </div>
-    <header className={`app-header fixed top-0 left-0 right-0 z-50 transition-all duration-300 px-2.5 sm:px-4 lg:px-6 2xl:px-8 max-w-full overflow-x-clip ${
+    <header ref={headerRef} className={`app-header fixed top-0 left-0 right-0 z-50 transition-[background-color,border-color,box-shadow] duration-200 px-2.5 sm:px-4 lg:px-6 2xl:px-8 max-w-full overflow-x-clip py-2.5 sm:py-3 ${
+      enableBackdropBlur ? '' : 'bg-[#0e0e11]'
+    } ${
       isScrolled 
-        ? 'py-2 bg-[#0e0e11] border-b border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.7)]' 
-        : 'py-3 bg-[#0e0e11] backdrop-blur-xl border-b border-white/[0.05] shadow-[0_4px_30px_rgba(0,0,0,0.4)]'
+        ? 'border-b border-white/[0.08] shadow-[0_12px_40px_rgba(0,0,0,0.7)]' 
+        : 'border-b border-white/[0.05] shadow-[0_4px_30px_rgba(0,0,0,0.4)]'
     } flex items-center justify-between gap-2`}>
+      {enableBackdropBlur && (
+        <div
+          aria-hidden="true"
+          className={`absolute inset-0 -z-10 pointer-events-none backdrop-blur-xl ${
+            theme === 'light' ? 'bg-transparent' : 'bg-[#0e0e11]/85'
+          }`}
+        />
+      )}
       {/* Top subtle ambient highlight */}
       <div className="absolute inset-x-0 top-0 h-[1px] bg-gradient-to-r from-transparent via-red-500/30 to-transparent pointer-events-none" />
 
@@ -331,10 +398,10 @@ function Navbar({
               loading="eager"
               decoding="async"
               style={{ aspectRatio: '1/1' }}
-              className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl shadow-md shadow-red-600/20 group-hover:scale-105 group-hover:shadow-red-600/40 transition-all object-cover ring-1 ring-white/10" 
+              className="w-7 h-7 sm:w-8 sm:h-8 rounded-xl shadow-md shadow-red-600/20 group-hover:scale-105 group-hover:shadow-red-600/40 transition-[transform,box-shadow] object-cover ring-1 ring-white/10" 
             />
           </div>
-          <span className="max-[420px]:hidden text-xl sm:text-2xl font-black tracking-wider bg-gradient-to-r from-red-500 via-rose-400 to-amber-200 bg-clip-text text-transparent uppercase drop-shadow group-hover:brightness-110 transition-all">
+          <span className="max-[420px]:hidden text-xl sm:text-2xl font-black tracking-wider bg-gradient-to-r from-red-500 via-rose-400 to-amber-200 bg-clip-text text-transparent uppercase drop-shadow group-hover:brightness-110 transition-[filter]">
             AniFlix
           </span>
           <span className="hidden xl:inline-flex items-center text-[10px] tracking-wider bg-red-500/10 text-red-400 px-2 py-0.5 rounded-full border border-red-500/25 font-bold font-mono shadow-sm">
@@ -343,10 +410,10 @@ function Navbar({
         </button>
 
         {/* Primary Navigation Pills — desktop only */}
-        <nav className="hidden lg:flex items-center gap-1 xl:gap-1.5 p-1 rounded-full bg-white/[0.03] border border-white/[0.06] backdrop-blur-md">
+        <nav className="hidden lg:flex items-center gap-1 xl:gap-1.5 p-1 rounded-full bg-white/[0.03] border border-white/[0.06]">
           <button 
             onClick={() => { setActiveTab('home'); onSearch(''); }}
-            className={`px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-all ${
+            className={`whitespace-nowrap shrink-0 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color,box-shadow] ${
               activeTab === 'home' && !searchQuery 
                 ? 'bg-white/15 text-white font-bold shadow-sm ring-1 ring-white/20' 
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -355,11 +422,23 @@ function Navbar({
             {t('home')}
           </button>
 
-          {/* Discover Dropdown */}
-          <div className="relative" ref={discoverContainerRef}>
+          {/* Discover Dropdown (expands on hover or press) */}
+          <div
+            className="relative"
+            ref={discoverContainerRef}
+            onMouseEnter={() => {
+              clearTimeout(discoverHoverTimerRef.current);
+              setShowDiscoverMenu(true);
+            }}
+            onMouseLeave={() => {
+              clearTimeout(discoverHoverTimerRef.current);
+              discoverHoverTimerRef.current = setTimeout(() => setShowDiscoverMenu(false), 160);
+            }}
+          >
             <button
-              onClick={() => setShowDiscoverMenu(!showDiscoverMenu)}
-              className={`flex items-center gap-1 xl:gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-all ${
+              type="button"
+              onClick={() => setShowDiscoverMenu(v => !v)}
+              className={`whitespace-nowrap shrink-0 flex items-center gap-1 xl:gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color,box-shadow] ${
                 isDiscoverActive 
                   ? 'bg-white/15 text-white font-bold shadow-sm ring-1 ring-white/20' 
                   : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -370,7 +449,9 @@ function Navbar({
             </button>
 
             {showDiscoverMenu && (
-              <div className="absolute left-0 top-full mt-2 w-48 bg-[#16161a]/95 border border-white/[0.1] rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.8)] backdrop-blur-2xl p-1.5 z-50 animate-in fade-in zoom-in-95">
+              <div className={`absolute left-0 top-full mt-2 w-48 border border-white/[0.1] rounded-2xl shadow-[0_20px_50px_rgba(0,0,0,0.8)] p-1.5 z-50 animate-in fade-in zoom-in-95 ${
+                enableBackdropBlur ? 'bg-[#16161a]/92 backdrop-blur-2xl' : 'bg-[#16161a]'
+              }`}>
                 <button
                   onClick={() => { setActiveTab('trending'); onSearch(''); setShowDiscoverMenu(false); }}
                   className={`w-full text-left px-3 py-2 rounded-xl text-xs transition-colors flex items-center gap-2.5 ${
@@ -423,7 +504,7 @@ function Navbar({
 
           <button 
             onClick={() => { setActiveTab('catalog'); onSearch(''); }}
-            className={`flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-all ${
+            className={`whitespace-nowrap shrink-0 flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color,box-shadow] ${
               activeTab === 'catalog' 
                 ? 'bg-white/15 text-white font-bold shadow-sm ring-1 ring-white/20' 
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -435,7 +516,7 @@ function Navbar({
           <button 
             onClick={() => { setActiveTab('schedule'); onSearch(''); }}
             aria-current={activeTab === 'schedule' ? 'page' : undefined}
-            className={`flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color] duration-150 ${
+            className={`whitespace-nowrap shrink-0 flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color] duration-150 ${
               activeTab === 'schedule' 
                 ? 'bg-white/15 text-white font-bold shadow-sm ring-1 ring-white/20' 
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -446,7 +527,7 @@ function Navbar({
           </button>
           <button 
             onClick={() => { setActiveTab('favorites'); onSearch(''); }}
-            className={`flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-all ${
+            className={`whitespace-nowrap shrink-0 flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color,box-shadow] ${
               activeTab === 'favorites' 
                 ? 'bg-white/15 text-white font-bold shadow-sm ring-1 ring-white/20' 
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -462,7 +543,7 @@ function Navbar({
           </button>
           <button 
             onClick={() => { setActiveTab('history'); onSearch(''); }}
-            className={`flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-all ${
+            className={`whitespace-nowrap shrink-0 flex items-center gap-1.5 px-2.5 xl:px-3.5 py-1 xl:py-1.5 rounded-full text-xs font-semibold transition-[background-color,color,box-shadow] ${
               activeTab === 'history' 
                 ? 'bg-white/15 text-white font-bold shadow-sm ring-1 ring-white/20' 
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'
@@ -481,33 +562,58 @@ function Navbar({
 
       {/* Right Side: Search, Downloader, Language & Settings */}
       <div className="flex items-center gap-1 min-[360px]:gap-1.5 sm:gap-2 shrink-0">
-        {/* Search Bar & Dropdown */}
-        <div className="relative flex items-center" ref={searchContainerRef}>
-          <div className={`flex items-center transition-all duration-300 rounded-full ${
-            isSearchOpen || searchQuery 
-              ? 'w-36 min-[420px]:w-48 sm:w-56 md:w-64 lg:w-72 bg-zinc-900/95 border border-white/20 px-3 py-1.5 shadow-xl ring-2 ring-red-500/20 backdrop-blur-xl' 
-              : 'w-8 h-8 sm:w-9 sm:h-9 justify-center cursor-pointer bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] hover:border-white/20 rounded-full transition-all text-zinc-300 hover:text-white shadow-sm'
-          }`}>
+        {/* Search Bar & Dropdown (expands on hover or press) */}
+        <div
+          className="relative flex items-center"
+          ref={searchContainerRef}
+          onMouseEnter={() => {
+            clearTimeout(searchHoverTimerRef.current);
+            setIsSearchOpen(true);
+            setShowHistoryDropdown(true);
+          }}
+          onMouseLeave={() => {
+            clearTimeout(searchHoverTimerRef.current);
+            searchHoverTimerRef.current = setTimeout(() => {
+              const inputFocused = searchInputRef.current && document.activeElement === searchInputRef.current;
+              if (!inputFocused && !searchQuery) {
+                setShowHistoryDropdown(false);
+                setIsSearchOpen(false);
+              }
+            }, 180);
+          }}
+        >
+          <div
+            onClick={() => {
+              clearTimeout(searchHoverTimerRef.current);
+              setIsSearchOpen(true);
+              setShowHistoryDropdown(true);
+              requestAnimationFrame(() => searchInputRef.current?.focus?.());
+            }}
+            className={`flex items-center transition-[width,background-color,border-color,box-shadow] duration-300 rounded-full ${
+              isSearchOpen || searchQuery 
+                ? 'w-36 min-[420px]:w-48 sm:w-56 md:w-64 lg:w-72 bg-zinc-900/95 border border-white/20 px-3 py-1.5 shadow-xl ring-2 ring-red-500/20' 
+                : 'w-8 h-8 sm:w-9 sm:h-9 justify-center cursor-pointer bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] hover:border-white/20 rounded-full text-zinc-300 hover:text-white shadow-sm'
+            }`}
+          >
             <Search 
               className={`w-4 h-4 cursor-pointer shrink-0 transition-colors ${isSearchOpen || searchQuery ? 'text-[#E50914]' : 'text-zinc-400 hover:text-white'}`} 
-              onClick={() => {
-                setIsSearchOpen(true);
-                setShowHistoryDropdown(true);
-              }}
             />
             {(isSearchOpen || searchQuery) && (
               <input
+                ref={searchInputRef}
                 id="navbar-search-input"
                 name="searchQuery"
                 type="text"
                 autoComplete="off"
                 value={searchQuery}
                 onChange={(e) => onSearch(e.target.value)}
-                onFocus={() => setShowHistoryDropdown(true)}
+                onFocus={() => {
+                  clearTimeout(searchHoverTimerRef.current);
+                  setShowHistoryDropdown(true);
+                }}
                 onKeyDown={handleKeyDown}
                 placeholder={t('searchPlaceholder')}
                 aria-label={t('searchPlaceholder') || '搜尋動漫'}
-                autoFocus
                 className="w-full bg-transparent text-xs sm:text-sm text-white placeholder-zinc-500 focus:outline-none ml-2 font-medium"
               />
             )}
@@ -531,7 +637,9 @@ function Navbar({
 
           {/* Search History & Trending Suggestions Dropdown */}
           {showHistoryDropdown && (
-            <div className="fixed left-3 right-3 top-[58px] w-auto max-h-[calc(100dvh-84px)] overflow-y-auto sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 bg-[#16161a]/98 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.8)] backdrop-blur-2xl z-50 p-2.5 animate-in fade-in zoom-in-95">
+            <div className={`fixed left-3 right-3 top-[calc(var(--titlebar-h,0px)+var(--navbar-h,58px)+4px)] w-auto max-h-[calc(100dvh-var(--titlebar-h,0px)-var(--navbar-h,58px)-16px)] overflow-y-auto sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-80 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.8)] z-50 p-2.5 animate-in fade-in zoom-in-95 ${
+              enableBackdropBlur ? 'bg-[#16161a]/92 backdrop-blur-2xl' : 'bg-[#16161a]'
+            }`}>
               {/* Live anime suggestions: real matches for Japanese / English / short names */}
               {searchQuery.trim() && (
                 <div className="mb-2 pb-2 border-b border-white/[0.08]">
@@ -613,7 +721,7 @@ function Navbar({
                         </div>
                         <button
                           onClick={(e) => handleRemoveHistoryItem(e, item)}
-                          className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-white hover:bg-white/10 rounded-lg transition-all"
+                          className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-white hover:bg-white/10 rounded-lg transition-[opacity,color,background-color]"
                           title="Remove from history"
                         >
                           <X className="w-3 h-3" />
@@ -653,13 +761,13 @@ function Navbar({
         {/* Download Manager Launcher Button */}
         <button
           onClick={onOpenDownloads}
-          className="relative flex items-center gap-1.5 bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 hover:text-white p-2 sm:px-3.5 sm:py-1.5 rounded-full border border-white/[0.08] hover:border-white/20 transition-all shadow-sm group"
+          className="relative flex items-center gap-1.5 bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 hover:text-white p-2 sm:px-3.5 sm:py-1.5 rounded-full border border-white/[0.08] hover:border-white/20 transition-colors shadow-sm group"
           title="Download Manager & Queue"
         >
           <Download className="w-4 h-4 text-[#E50914] group-hover:scale-110 transition-transform" />
           <span className="text-xs font-semibold hidden min-[1680px]:inline ml-1">{t('downloads')}</span>
           {activeDownloadsCount > 0 && (
-            <span className="flex items-center justify-center w-4 h-4 bg-[#E50914] text-white text-[10px] font-black rounded-full animate-pulse shadow-md shadow-red-600/50">
+            <span className="flex items-center justify-center w-4 h-4 bg-[#E50914] text-white text-[10px] font-black rounded-full shadow-md shadow-red-600/50">
               {activeDownloadsCount}
             </span>
           )}
@@ -683,7 +791,7 @@ function Navbar({
           >
             <Bell className="w-4 h-4 text-amber-400" />
             {unreadCount > 0 && (
-              <span className="absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-4 h-4 px-1 bg-red-600 text-white text-[10px] font-black rounded-full shadow-md animate-pulse">
+              <span className="absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-4 h-4 px-1 bg-red-600 text-white text-[10px] font-black rounded-full shadow-md">
                 {unreadCount > 9 ? '9+' : unreadCount}
               </span>
             )}
@@ -691,7 +799,9 @@ function Navbar({
 
           {/* Notifications Dropdown Panel */}
           {showNotificationsDropdown && (
-            <div className="fixed left-3 right-3 top-[58px] w-auto max-h-[calc(100dvh-84px)] sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 bg-[#16161a]/98 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.85)] backdrop-blur-2xl overflow-hidden z-50 animate-in fade-in zoom-in-95 flex flex-col">
+            <div className={`fixed left-3 right-3 top-[calc(var(--titlebar-h,0px)+var(--navbar-h,58px)+4px)] w-auto max-h-[calc(100dvh-var(--titlebar-h,0px)-var(--navbar-h,58px)-16px)] sm:absolute sm:left-auto sm:right-0 sm:top-full sm:mt-2 sm:w-96 border border-white/[0.12] rounded-2xl shadow-[0_25px_50px_rgba(0,0,0,0.85)] overflow-hidden z-50 animate-in fade-in zoom-in-95 flex flex-col ${
+              enableBackdropBlur ? 'bg-[#16161a]/92 backdrop-blur-2xl' : 'bg-[#16161a]'
+            }`}>
               {/* Header */}
               <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/[0.08] bg-white/[0.02]">
                 <div className="flex items-center gap-2">
@@ -717,7 +827,7 @@ function Navbar({
                         setDesktopNotificationsOn(next);
                         setDesktopNotificationsEnabled(next);
                       }}
-                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold transition-all border ${
+                      className={`text-[10px] px-2 py-0.5 rounded-full font-bold transition-colors border ${
                         desktopNotificationsOn
                           ? 'bg-emerald-600/25 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600/40'
                           : 'bg-zinc-700/40 text-zinc-300 border-zinc-600/50 hover:bg-zinc-700/70'
@@ -734,7 +844,7 @@ function Navbar({
                         const p = await requestNotificationPermission();
                         setNotifPermission(p);
                       }}
-                      className="text-[10px] bg-red-600/30 text-red-300 hover:bg-red-600 hover:text-white px-2 py-0.5 rounded-full font-bold transition-all border border-red-500/40"
+                      className="text-[10px] bg-red-600/30 text-red-300 hover:bg-red-600 hover:text-white px-2 py-0.5 rounded-full font-bold transition-colors border border-red-500/40"
                     >
                       開啟桌面推播
                     </button>
@@ -811,11 +921,23 @@ function Navbar({
           )}
         </div>
 
-        {/* Language Switcher Dropdown */}
-        <div className="relative" ref={langContainerRef}>
+        {/* Language Switcher Dropdown (expands on hover or press) */}
+        <div
+          className="relative"
+          ref={langContainerRef}
+          onMouseEnter={() => {
+            clearTimeout(langHoverTimerRef.current);
+            setShowLangMenu(true);
+          }}
+          onMouseLeave={() => {
+            clearTimeout(langHoverTimerRef.current);
+            langHoverTimerRef.current = setTimeout(() => setShowLangMenu(false), 160);
+          }}
+        >
           <button
-            onClick={() => setShowLangMenu(!showLangMenu)}
-            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 hover:text-white text-xs font-semibold border border-white/[0.08] hover:border-white/20 transition-all shadow-sm group"
+            type="button"
+            onClick={() => setShowLangMenu(v => !v)}
+            className="flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 py-1.5 rounded-full bg-white/[0.06] hover:bg-white/[0.12] text-zinc-200 hover:text-white text-xs font-semibold border border-white/[0.08] hover:border-white/20 transition-colors shadow-sm group"
             title="Switch Language / 切換語言"
           >
             <Globe className="w-3.5 h-3.5 text-rose-400 group-hover:rotate-45 transition-transform" />
@@ -853,7 +975,7 @@ function Navbar({
         <button
           type="button"
           onClick={() => onToggleTheme(theme === 'light' ? 'dark' : 'light')}
-          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] hover:border-white/20 text-zinc-300 hover:text-white transition-all shadow-sm group motion-safe:active:scale-95"
+          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] hover:border-white/20 text-zinc-300 hover:text-white transition-[transform,background-color,border-color,color] shadow-sm group motion-safe:active:scale-95"
           title={theme === 'light' ? '切換為深色模式 (Dark Mode)' : '切換為淺色模式 (Light Mode)'}
           aria-label={theme === 'light' ? '切換為深色模式' : '切換為淺色模式'}
         >
@@ -882,7 +1004,7 @@ function Navbar({
         {/* Settings & Plugins Button */}
         <button
           onClick={onOpenSettings}
-          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] hover:border-white/20 text-zinc-300 hover:text-white transition-all shadow-sm group"
+          className="w-8 h-8 sm:w-9 sm:h-9 flex items-center justify-center rounded-full bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] hover:border-white/20 text-zinc-300 hover:text-white transition-colors shadow-sm group"
           title={t('settings')}
         >
           <Settings className="w-4 h-4 group-hover:rotate-90 transition-transform duration-300" />
@@ -892,15 +1014,17 @@ function Navbar({
 
     {/* Mobile Navigation Drawer */}
     {showMobileMenu && (
-      <div className="fixed top-[52px] left-0 right-0 z-40 lg:hidden max-h-[calc(100dvh-56px)] overflow-y-auto bg-[#0e0e11]/98 backdrop-blur-2xl border-b border-white/[0.08] shadow-2xl px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex flex-col gap-1 animate-in fade-in slide-in-from-top-2">
-        <button onClick={() => { setActiveTab('home'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'home' && !searchQuery ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}>{t('home')}</button>
-        <button onClick={() => { setActiveTab('trending'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'trending' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Flame className="w-4 h-4 text-amber-400" />{t('trending')}</button>
-        <button onClick={() => { setActiveTab('upcoming'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'upcoming' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Clock className="w-4 h-4 text-cyan-400" />{t('upcoming')}</button>
-        <button onClick={() => { setActiveTab('top-rated'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'top-rated' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Star className="w-4 h-4 text-yellow-400 fill-yellow-400" />{t('topRated')}</button>
-        <button onClick={() => { setActiveTab('catalog'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'catalog' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Compass className="w-4 h-4 text-amber-400" />{t('catalog')}</button>
-              <button onClick={() => { setActiveTab('schedule'); onSearch(''); setShowMobileMenu(false); }} aria-current={activeTab === 'schedule' ? 'page' : undefined} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'schedule' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><CalendarDays className="w-4 h-4 text-cyan-400" />{t('schedule')}</button>
-        <button onClick={() => { setActiveTab('favorites'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'favorites' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Heart className={`w-4 h-4 ${favoritesCount > 0 ? 'text-red-500 fill-red-500' : ''}`} />{t('favorites')}{favoritesCount > 0 && <span className="ml-auto text-[10px] bg-red-500/20 text-red-400 px-1.5 py-0.5 rounded-full font-bold">{favoritesCount}</span>}</button>
-        <button onClick={() => { setActiveTab('history'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-all ${activeTab === 'history' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><History className={`w-4 h-4 ${watchHistoryCount > 0 ? 'text-indigo-400' : ''}`} />{t('history')}{watchHistoryCount > 0 && <span className="ml-auto text-[10px] bg-indigo-500/20 text-indigo-400 px-1.5 py-0.5 rounded-full font-bold">{watchHistoryCount}</span>}</button>
+      <div className={`fixed top-[calc(var(--titlebar-h,0px)+var(--navbar-h,58px))] left-0 right-0 z-40 lg:hidden max-h-[calc(100dvh-var(--titlebar-h,0px)-var(--navbar-h,58px))] overflow-y-auto border-b border-white/[0.08] shadow-2xl px-4 py-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] flex flex-col gap-1 animate-in fade-in slide-in-from-top-2 ${
+        enableBackdropBlur ? 'bg-[#0e0e11]/92 backdrop-blur-2xl' : 'bg-[#0e0e11]'
+      }`}>
+        <button onClick={() => { setActiveTab('home'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'home' && !searchQuery ? 'bg-white/10 text-white' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}>{t('home')}</button>
+        <button onClick={() => { setActiveTab('trending'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'trending' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Flame className="w-4 h-4 text-amber-400" />{t('trending')}</button>
+        <button onClick={() => { setActiveTab('upcoming'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'upcoming' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Clock className="w-4 h-4 text-cyan-400" />{t('upcoming')}</button>
+        <button onClick={() => { setActiveTab('top-rated'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'top-rated' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Star className="w-4 h-4 text-yellow-400 fill-yellow-400" />{t('topRated')}</button>
+        <button onClick={() => { setActiveTab('catalog'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'catalog' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Compass className="w-4 h-4 text-amber-400" />{t('catalog')}</button>
+              <button onClick={() => { setActiveTab('schedule'); onSearch(''); setShowMobileMenu(false); }} aria-current={activeTab === 'schedule' ? 'page' : undefined} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'schedule' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><CalendarDays className="w-4 h-4 text-cyan-400" />{t('schedule')}</button>
+        <button onClick={() => { setActiveTab('favorites'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'favorites' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><Heart className={`w-4 h-4 ${favoritesCount > 0 ? 'text-red-500 fill-red-500' : ''}`} />{t('favorites')}{favoritesCount > 0 && <span className="ml-auto text-[10px] bg-red-500/20 text-red-400 px-1.5 py-0.5 rounded-full font-bold">{favoritesCount}</span>}</button>
+        <button onClick={() => { setActiveTab('history'); onSearch(''); setShowMobileMenu(false); }} className={`flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm font-semibold transition-colors ${activeTab === 'history' ? 'bg-red-600/20 text-rose-400' : 'text-zinc-400 hover:text-white hover:bg-white/[0.06]'}`}><History className={`w-4 h-4 ${watchHistoryCount > 0 ? 'text-indigo-400' : ''}`} />{t('history')}{watchHistoryCount > 0 && <span className="ml-auto text-[10px] bg-indigo-500/20 text-indigo-400 px-1.5 py-0.5 rounded-full font-bold">{watchHistoryCount}</span>}</button>
       </div>
     )}
     </>

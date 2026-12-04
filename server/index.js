@@ -32,7 +32,7 @@ import { resolveStream, getAvailableEpisodes } from './services/streamResolver.j
 import { launchMpv, openFolder, openMagnetLink } from './services/playerLauncher.js';
 import { downloadManager, DEFAULT_DOWNLOAD_DIR } from './services/downloader.js';
 import { applyRuntimeNetworkOptions } from './services/networkOptions.js';
-import { handleProxyStream, handleProxyImage, handleSubtitleProxy } from './services/proxy.js';
+import { handleProxyStream, handleProxyImage, handleSubtitleProxy, decodeSubtitleBuffer } from './services/proxy.js';
 import { mediaCache } from './services/mediaCache.js';
 import { handleSubtitleTranslate } from './services/subtitleTranslator.js';
 import {
@@ -55,7 +55,7 @@ const {
   mergeWithDefaults
 } = sharedSettings;
 import { computeRecommendations, getRecommendationEngineStatus } from './services/recommendation.js';
-import { findLocalSubtitles, assToVtt, srtToVtt } from './services/localSubtitleService.js';
+import { findLocalSubtitles, assToVtt, srtToVtt, convertSubtitleToVtt } from './services/localSubtitleService.js';
 import fs from 'fs';
 import path from 'path';
 import os from 'os';
@@ -248,7 +248,21 @@ const PORT = process.env.PORT || 3001;
 // Trust reverse proxies (Synology DSM Nginx, Cloudflare, Traefik, Caddy)
 app.set('trust proxy', true);
 
-app.use(cors());
+const corsMiddleware = cors();
+const CUSTOM_OPTIONS_PATHS = new Set([
+  '/api/proxy',
+  '/api/proxy/image',
+  '/api/subtitles/proxy',
+  '/api/subtitles/translate',
+  '/api/subtitles/local/file',
+  '/api/downloads/stream'
+]);
+app.use((req, res, next) => {
+  if (req.method === 'OPTIONS' && CUSTOM_OPTIONS_PATHS.has(req.path)) {
+    return next();
+  }
+  return corsMiddleware(req, res, next);
+});
 // Body limits: a synced profile (favorites + watch history for hundreds of titles) easily
 // exceeds Express' 100 kB default and used to fail with an HTML 413 page, which the client
 // then reported as "Unexpected token '<' ... is not valid JSON". Keep generous, explicit caps.
@@ -625,7 +639,9 @@ app.get('/api/recommendations/engine', async (req, res) => {
 
 // --- Stream & Player Routes ---
 
+app.options('/api/proxy', handleProxyStream);
 app.get('/api/proxy', handleProxyStream);
+app.options('/api/proxy/image', handleProxyImage);
 app.get('/api/proxy/image', handleProxyImage);
 
 // Media & Image Cache Management
@@ -648,9 +664,11 @@ app.post('/api/cache/clear', (req, res) => {
   }
 });
 
+app.options('/api/subtitles/translate', handleSubtitleTranslate);
 app.get('/api/subtitles/translate', handleSubtitleTranslate);
 
 // Remote subtitle proxy (CORS-free fetching of third-party .vtt / .ass files).
+app.options('/api/subtitles/proxy', handleSubtitleProxy);
 app.get('/api/subtitles/proxy', handleSubtitleProxy);
 
 // Traditional <-> Simplified conversion for local subtitle files (query `convert`).
@@ -675,23 +693,30 @@ app.get('/api/subtitles/local', async (req, res) => {
 
 // Stream local subtitle file converted to WebVTT on the fly.
 // `?convert=trad|simp` additionally converts the cue text (OpenCC) without a round trip.
-app.get('/api/subtitles/local/file', (req, res) => {
+function handleLocalSubtitleFile(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
   try {
     const filePath = req.query.path;
     if (!filePath || !fs.existsSync(filePath)) {
       return res.status(404).send('Subtitle file not found');
     }
     const ext = path.extname(filePath).toLowerCase();
-    const raw = fs.readFileSync(filePath, 'utf-8');
+    const rawBuffer = fs.readFileSync(filePath);
+    const decoded = decodeSubtitleBuffer(rawBuffer);
     res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache');
 
-    let payload = raw;
-    if (ext === '.ass' || ext === '.ssa') {
-      payload = assToVtt(raw);
-    } else if (ext === '.srt') {
-      payload = srtToVtt(raw);
-    }
+    const formatHint = ext.replace(/^\./, '');
+    let payload = convertSubtitleToVtt(decoded, formatHint === 'webvtt' ? 'vtt' : formatHint);
 
     const convertRaw = String(req.query.convert || '').toLowerCase();
     const convert = convertRaw === 'to-trad' ? 'trad'
@@ -704,11 +729,17 @@ app.get('/api/subtitles/local/file', (req, res) => {
       console.warn('[Subtitles] Script conversion failed:', convErr.message);
     }
 
+    res.setHeader('Content-Length', Buffer.byteLength(payload, 'utf8'));
+    if (req.method === 'HEAD') {
+      return res.status(200).end();
+    }
     res.send(payload);
   } catch (err) {
     res.status(500).send(`Error reading subtitle: ${err.message}`);
   }
-});
+}
+app.options('/api/subtitles/local/file', handleLocalSubtitleFile);
+app.get('/api/subtitles/local/file', handleLocalSubtitleFile);
 
 app.post('/api/stream', async (req, res) => {
   try {
@@ -986,7 +1017,21 @@ app.get('/api/downloads/files', (req, res) => {
 });
 
 // Stream downloaded video with HTTP 206 Range support (required for iOS Safari and mobile Chrome)
-app.get('/api/downloads/stream', (req, res) => {
+function setDownloadStreamCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Accept-Ranges, Content-Type');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+}
+
+function handleDownloadStream(req, res) {
+  setDownloadStreamCorsHeaders(res);
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
   try {
     const relPath = req.query.path;
     if (!relPath || typeof relPath !== 'string') {
@@ -1001,45 +1046,89 @@ app.get('/api/downloads/stream', (req, res) => {
     }
 
     const stat = fs.statSync(fullPath);
+    if (!stat.isFile()) {
+      return res.status(404).send('Video file not found');
+    }
+
     const fileSize = stat.size;
     const range = req.headers.range;
 
     const ext = path.extname(fullPath).toLowerCase();
     const contentType = ext === '.mp4' ? 'video/mp4' : ext === '.mkv' ? 'video/x-matroska' : ext === '.webm' ? 'video/webm' : 'video/mp4';
 
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', fileSize);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      return res.status(200).end();
+    }
 
-      if (start >= fileSize || end >= fileSize) {
-        res.status(416).set('Content-Range', `bytes */${fileSize}`).end();
-        return;
+    if (range) {
+      const m = String(range).trim().match(/^bytes=(\d*)-(\d*)$/i);
+      if (!m || (!m[1] && !m[2])) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
       }
 
+      let start, end;
+      if (m[1] === '') {
+        const suffix = Number(m[2]);
+        if (!Number.isFinite(suffix) || suffix <= 0 || fileSize === 0) {
+          res.setHeader('Content-Range', `bytes */${fileSize}`);
+          return res.status(416).end();
+        }
+        start = Math.max(0, fileSize - suffix);
+        end = fileSize - 1;
+      } else {
+        start = Number(m[1]);
+        end = m[2] === '' ? fileSize - 1 : Number(m[2]);
+      }
+
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= fileSize || end < start) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
+
+      end = Math.min(end, fileSize - 1);
       const chunkSize = (end - start) + 1;
       const fileStream = fs.createReadStream(fullPath, { start, end });
 
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Accept-Ranges': 'bytes',
-        'Content-Length': chunkSize,
-        'Content-Type': contentType,
+      req.on('close', () => fileStream.destroy());
+      fileStream.on('error', (streamErr) => {
+        console.error('Error reading download stream:', streamErr);
+        if (!res.headersSent) res.status(500).send('Stream error');
+        else res.end();
       });
+
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${fileSize}`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Length', chunkSize);
+      res.setHeader('Content-Type', contentType);
       fileStream.pipe(res);
     } else {
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': contentType,
-        'Accept-Ranges': 'bytes',
+      const fileStream = fs.createReadStream(fullPath);
+
+      req.on('close', () => fileStream.destroy());
+      fileStream.on('error', (streamErr) => {
+        console.error('Error reading download stream:', streamErr);
+        if (!res.headersSent) res.status(500).send('Stream error');
+        else res.end();
       });
-      fs.createReadStream(fullPath).pipe(res);
+
+      res.status(200);
+      res.setHeader('Content-Length', fileSize);
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      fileStream.pipe(res);
     }
   } catch (err) {
     console.error('Error streaming download:', err);
-    res.status(500).send('Stream error');
+    if (!res.headersSent) res.status(500).send('Stream error');
   }
-});
+}
+app.options('/api/downloads/stream', handleDownloadStream);
+app.get('/api/downloads/stream', handleDownloadStream);
 
 // Direct file download or deletion
 app.get('/api/downloads/file', (req, res) => {

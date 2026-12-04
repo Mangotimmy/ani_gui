@@ -16,6 +16,7 @@
 import fs from 'fs';
 import * as OpenCC from 'opencc-js';
 import { mediaCache } from './mediaCache.js';
+import { convertSubtitleToVtt, normalizeVttTimingLine } from './localSubtitleService.js';
 
 const s2tw = OpenCC.Converter ? OpenCC.Converter({ from: 'cn', to: 'tw' }) : (s => s);
 const s2cn = OpenCC.Converter ? OpenCC.Converter({ from: 'tw', to: 'cn' }) : (s => s);
@@ -108,13 +109,13 @@ function parseSubtitleBlocks(rawText) {
   let identifier = null;
   let timing = null;
   let currentTexts = [];
-  let isHeader = /^WEBVTT/.test(text.trim().slice(0, 10));
+  let isHeader = /^WEBVTT/i.test(text.trim().slice(0, 10));
 
   const flush = () => {
     if (timing) {
       cues.push({
         identifier,
-        timing: timing.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2'),
+        timing: normalizeVttTimingLine(timing),
         text: currentTexts.join('\n').trim()
       });
     }
@@ -365,11 +366,12 @@ async function fetchSourceVtt(url, referer) {
 async function doTranslate(vttUrl, targetLang, referer) {
   const startedAt = Date.now();
   const deadline = startedAt + TIME_BUDGET_MS;
-  const rawVtt = await fetchSourceVtt(vttUrl, referer);
+  const rawSource = await fetchSourceVtt(vttUrl, referer);
+  const rawVtt = convertSubtitleToVtt(rawSource);
   const cues = parseSubtitleBlocks(rawVtt);
 
   if (cues.length === 0) {
-    // Nothing to translate (e.g. empty track) — hand back the original untouched.
+    // Nothing to translate (e.g. empty track) — hand back the normalized track untouched.
     return rawVtt;
   }
 
@@ -432,6 +434,16 @@ export async function handleSubtitleTranslate(req, res) {
   const { url, referer } = req.query;
   const targetLang = normalizeTargetLang(req.query.targetLang || req.query.to || req.query.lang);
 
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Content-Type, Accept');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Type');
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
   res.setHeader('Content-Type', 'text/vtt; charset=utf-8');
 
   if (!url) {
@@ -442,16 +454,25 @@ export async function handleSubtitleTranslate(req, res) {
   try {
     const vtt = await translateVtt(url, targetLang, referer);
     res.setHeader('Cache-Control', 'public, max-age=86400');
+    if (req.method === 'HEAD') {
+      res.setHeader('Content-Length', Buffer.byteLength(vtt || 'WEBVTT\n\n', 'utf8'));
+      return res.status(200).end();
+    }
     res.send(vtt || 'WEBVTT\n\n');
   } catch (err) {
     console.warn('[SubtitleTranslator] Translation failed, serving original track:', err.message);
     try {
       const sourceUrl = resolveSubtitleSourceUrl(url);
-      const original = await fetchSourceVtt(sourceUrl, referer);
+      const original = convertSubtitleToVtt(await fetchSourceVtt(sourceUrl, referer));
       res.setHeader('Cache-Control', 'public, max-age=300');
+      if (req.method === 'HEAD') {
+        res.setHeader('Content-Length', Buffer.byteLength(original || 'WEBVTT\n\n', 'utf8'));
+        return res.status(200).end();
+      }
       res.send(original);
     } catch (fallbackErr) {
       // Last resort: an empty but valid track beats a broken request.
+      if (req.method === 'HEAD') return res.status(200).end();
       res.status(200).send('WEBVTT\n\n');
     }
   }

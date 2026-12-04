@@ -1,6 +1,5 @@
 import React, { useState, startTransition } from 'react';
 import { Play, Download, Info, Star, Heart, Sparkles } from 'lucide-react';
-import { getAnimeCoverUrl } from '../utils/image.js';
 import { ThumbnailImage } from './ThumbnailImage.jsx';
 import { pickAnimeTitle } from '../utils/titles.js';
 
@@ -17,7 +16,6 @@ function AnimeCard({
   const [isHovered, setIsHovered] = useState(false);
 
   const title = pickAnimeTitle(anime, currentLang) || 'Anime';
-  const poster = getAnimeCoverUrl(anime);
   const score = anime.averageScore ? `${anime.averageScore}%` : null;
 
   return (
@@ -28,7 +26,7 @@ function AnimeCard({
       onMouseLeave={() => setIsHovered(false)}
     >
       {/* Poster Image Container with Animata spotlight & better-ui outline */}
-      <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800 shadow-md card-hover-effect transition-all duration-300 group-hover:border-red-500/50 outline outline-1 outline-white/10 -outline-offset-1">
+      <div className="relative aspect-[2/3] w-full rounded-xl overflow-hidden bg-zinc-900 border border-zinc-800 shadow-md card-hover-effect group-hover:border-red-500/50">
         <ThumbnailImage
           src={anime}
           alt={title}
@@ -96,13 +94,10 @@ function AnimeCard({
 
         {/* Bottom Title Gradient Overlay on Card */}
         <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 bg-gradient-to-t from-black/95 via-black/70 to-transparent p-2.5 pt-6 flex flex-col justify-end">
-          {isRecommendation && anime.recommendationReason && (
-            <div className="text-[10px] text-amber-300 font-semibold line-clamp-1 mb-1 flex items-center gap-1 bg-amber-950/85 px-1.5 py-0.5 rounded border border-amber-500/30 shadow-sm">
-              <Sparkles className="w-2.5 h-2.5 text-amber-400 shrink-0" />
-              <span className="truncate">{anime.recommendationReason}</span>
-            </div>
-          )}
-          <h3 className="text-xs sm:text-sm font-extrabold text-white line-clamp-1 group-hover:text-red-300 drop-shadow-[0_1px_3px_rgba(0,0,0,0.9)] transition-colors">
+          <h3
+            className="text-xs sm:text-sm font-extrabold text-white line-clamp-1 group-hover:text-red-300 transition-colors"
+            style={{ textShadow: '0 1px 3px rgba(0, 0, 0, 0.9)' }}
+          >
             {title}
           </h3>
           <div className="flex items-center justify-between text-[11px] text-zinc-400 mt-0.5">

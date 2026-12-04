@@ -1,6 +1,6 @@
-// src/components/AnimeCarousel.jsx - Infinite Horizontal Scrolling Carousel with Auto-Load
+// src/components/AnimeCarousel.jsx - Horizontal Scrolling Carousel
 import React, { useRef, useState, useEffect, startTransition } from 'react';
-import { ChevronLeft, ChevronRight, Loader2 } from 'lucide-react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import AnimeCard from './AnimeCard';
 
 const INITIAL_VISIBLE_CARDS = 12;
@@ -15,16 +15,11 @@ function AnimeCarousel({
   onMoreInfo,
   favoriteIds = new Set(),
   onToggleFavorite,
-  currentLang = 'zh-TW',
-  onLoadMore,
-  isLoadingMore = false,
-  hasMore = false,
-  isRecommendation = false
+  currentLang = 'zh-TW'
 }) {
   const rowRef = useRef(null);
   const autoScrollRafRef = useRef(null);
   const autoScrollDirRef = useRef(null);
-  const loadMoreStateRef = useRef({ onLoadMore, isLoadingMore, hasMore });
   const [showAll, setShowAll] = useState(() => animes.length <= INITIAL_VISIBLE_CARDS);
 
   useEffect(() => {
@@ -46,10 +41,6 @@ function AnimeCarousel({
       clearTimeout(timer);
     };
   }, [showAll, animes.length]);
-
-  React.useEffect(() => {
-    loadMoreStateRef.current = { onLoadMore, isLoadingMore, hasMore };
-  }, [onLoadMore, isLoadingMore, hasMore]);
 
   const stopAutoScroll = React.useCallback(() => {
     autoScrollDirRef.current = null;
@@ -82,13 +73,6 @@ function AnimeCarousel({
       const delta = ( autoScrollDirRef.current === 'left' ? -1 : 1 ) * SPEED_PX_PER_SEC * dt;
       el.scrollLeft += delta;
 
-      if (autoScrollDirRef.current === 'right') {
-        const { onLoadMore: loadFn, isLoadingMore: loading, hasMore: more } = loadMoreStateRef.current;
-        if (loadFn && !loading && more && el.scrollLeft + el.clientWidth >= el.scrollWidth - 600) {
-          loadFn();
-        }
-      }
-
       // Stop if reached extreme left boundary
       if (autoScrollDirRef.current === 'left' && el.scrollLeft <= 0) {
         stopAutoScroll();
@@ -109,7 +93,7 @@ function AnimeCarousel({
     if (direction === 'right') setShowAll(true);
     if (rowRef.current) {
       rowRef.current.style.scrollBehavior = 'smooth';
-      const { scrollLeft, clientWidth, scrollWidth } = rowRef.current;
+      const { scrollLeft, clientWidth } = rowRef.current;
       const scrollAmount = clientWidth * 0.75;
       const targetLeft = direction === 'left' ? scrollLeft - scrollAmount : scrollLeft + scrollAmount;
       
@@ -117,24 +101,14 @@ function AnimeCarousel({
         left: targetLeft,
         behavior: 'smooth'
       });
-
-      // Trigger load more if scrolling near the end
-      if (direction === 'right' && onLoadMore && !isLoadingMore && hasMore) {
-        if (targetLeft + clientWidth >= scrollWidth - 600) {
-          onLoadMore();
-        }
-      }
     }
   };
 
   const handleScroll = () => {
     if (!showAll) setShowAll(true);
-    if (!rowRef.current || !onLoadMore || isLoadingMore || !hasMore) return;
-    const { scrollLeft, clientWidth, scrollWidth } = rowRef.current;
-    if (scrollLeft + clientWidth >= scrollWidth - 500) {
-      onLoadMore();
-    }
   };
+
+  const hasAnimes = animes.length > 0;
 
   // Mouse wheel over carousel: when user scrolls vertically with mouse wheel,
   // ensure the window scrolls smoothly up and down instead of trapping cursor!
@@ -154,7 +128,7 @@ function AnimeCarousel({
     };
     el.addEventListener('wheel', onWheel, { passive: true });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [animes.length]);
+  }, [hasAnimes]);
 
   if (!animes || animes.length === 0) return null;
 
@@ -184,11 +158,6 @@ function AnimeCarousel({
           <span className="text-xs text-zinc-400 font-semibold font-mono">
             {animes.length} {currentLang === 'ja' ? '作品' : currentLang.startsWith('zh') ? '部作品' : 'titles'}
           </span>
-          {hasMore && (
-            <span className="text-[10px] font-bold text-red-400 bg-red-950/50 px-2 py-0.5 rounded-full border border-red-800/40 uppercase tracking-wider">
-              ∞ 無限載入
-            </span>
-          )}
         </div>
       </div>
 
@@ -200,7 +169,7 @@ function AnimeCarousel({
           onMouseEnter={() => startAutoScroll('left')}
           onMouseLeave={stopAutoScroll}
           onBlur={stopAutoScroll}
-          className="absolute left-0 top-1/2 -translate-y-1/2 z-30 w-10 h-28 bg-black/70 hover:bg-black/90 text-white rounded-r-md flex items-center justify-center opacity-0 group-hover/row:opacity-100 transition-[opacity,background-color] duration-200 backdrop-blur-sm shadow-xl"
+          className="absolute left-0 top-1/2 -translate-y-1/2 z-30 w-10 h-28 bg-black/80 hover:bg-black/95 text-white rounded-r-md flex items-center justify-center opacity-0 group-hover/row:opacity-100 transition-[opacity,background-color] duration-200 shadow-xl"
           aria-label="Scroll left"
         >
           <ChevronLeft className="w-6 h-6" />
@@ -222,17 +191,8 @@ function AnimeCarousel({
               isFavorite={favoriteIds.has(anime.id)}
               onToggleFavorite={onToggleFavorite}
               currentLang={currentLang}
-              isRecommendation={isRecommendation}
             />
           ))}
-
-          {/* Endless Scroll Loading Tile */}
-          {isLoadingMore && (
-            <div className="flex-none w-[120px] sm:w-[150px] aspect-[2/3] rounded-xl bg-zinc-900/60 border border-zinc-800 flex flex-col items-center justify-center text-zinc-500 gap-2 shrink-0 animate-pulse">
-              <Loader2 className="w-6 h-6 text-[#E50914] animate-spin" />
-              <span className="text-[11px] font-semibold text-zinc-400">載入更多...</span>
-            </div>
-          )}
         </div>
 
         {/* Right Arrow Button (supports Hover Auto-Scroll + Click Jump) */}
@@ -241,7 +201,7 @@ function AnimeCarousel({
           onMouseEnter={() => startAutoScroll('right')}
           onMouseLeave={stopAutoScroll}
           onBlur={stopAutoScroll}
-          className="absolute right-0 top-1/2 -translate-y-1/2 z-30 w-10 h-28 bg-black/70 hover:bg-black/90 text-white rounded-l-md flex items-center justify-center opacity-0 group-hover/row:opacity-100 transition-[opacity,background-color] duration-200 backdrop-blur-sm shadow-xl"
+          className="absolute right-0 top-1/2 -translate-y-1/2 z-30 w-10 h-28 bg-black/80 hover:bg-black/95 text-white rounded-l-md flex items-center justify-center opacity-0 group-hover/row:opacity-100 transition-[opacity,background-color] duration-200 shadow-xl"
           aria-label="Scroll right"
         >
           <ChevronRight className="w-6 h-6" />

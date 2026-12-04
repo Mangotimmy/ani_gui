@@ -60,8 +60,14 @@ export function normalizeSubtitleFormat(value, fallback = 'vtt') {
 function cleanSubtitleUrl(value = '') {
   let url = String(value || '').trim();
   if (!url) return '';
-  // JSON-escaped slashes/ampersands from inline SvelteKit/WordPress configs.
-  url = url.replace(/\\\//g, '/').replace(/\\u0026/gi, '&');
+  // JSON-escaped slashes/ampersands/query chars from inline SvelteKit/WordPress configs.
+  url = url
+    .replace(/\\\//g, '/')
+    .replace(/\\u002f/gi, '/')
+    .replace(/\\u0026/gi, '&')
+    .replace(/\\u003a/gi, ':')
+    .replace(/\\u003d/gi, '=')
+    .replace(/\\u003f/gi, '?');
   url = decodeHtmlEntities(url);
   if (url.startsWith('//')) url = `https:${url}`;
   return url;

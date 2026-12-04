@@ -35,8 +35,9 @@
 // ---------------------------------------------------------------------------
 
 const VERTEX_SHADER = `#version 300 es
+precision highp float;
 in vec2 aPosition;
-out vec2 vUV;
+out highp vec2 vUV;
 
 void main() {
   vUV = aPosition * 0.5 + 0.5;
@@ -44,28 +45,41 @@ void main() {
 }
 `;
 
+// Flip Y in the EASU vertex shader instead of UNPACK_FLIP_Y_WEBGL so Chromium/ANGLE keeps
+// its zero-copy D3D11 hardware video-to-texture fast path on Windows Electron.
+const VERTEX_SHADER_FLIP_Y = `#version 300 es
+precision highp float;
+in vec2 aPosition;
+out highp vec2 vUV;
+
+void main() {
+  vUV = vec2(aPosition.x * 0.5 + 0.5, 0.5 - aPosition.y * 0.5);
+  gl_Position = vec4(aPosition, 0.0, 1.0);
+}
+`;
+
 const EASU_FRAGMENT_SHADER = `#version 300 es
 // FidelityFX FSR 1.0 - EASU pass (GLSL ES 3.00 re-interpretation, MIT licensed).
-precision highp float;
+precision mediump float;
 
-in vec2 vUV;
+in highp vec2 vUV;
 out vec4 fragColor;
 
 uniform sampler2D uSource;
-uniform vec2 uSourceTexel; // 1.0 / source resolution
+uniform highp vec2 uSourceTexel; // 1.0 / source resolution
 
 float FsrLuma(vec3 color) {
   return dot(color, vec3(0.299, 0.587, 0.114));
 }
 
-vec3 FsrSample(vec2 uv) {
-  vec2 clampedUv = clamp(uv, uSourceTexel * 0.5, vec2(1.0) - uSourceTexel * 0.5);
+vec3 FsrSample(highp vec2 uv) {
+  highp vec2 clampedUv = clamp(uv, uSourceTexel * 0.5, vec2(1.0) - uSourceTexel * 0.5);
   return texture(uSource, clampedUv).rgb;
 }
 
 // 3x3 tent base + directional taps along the local edge.
-vec3 FsrEasu(vec2 uv) {
-  vec2 texel = uSourceTexel;
+vec3 FsrEasu(highp vec2 uv) {
+  highp vec2 texel = uSourceTexel;
 
   vec3 nw = FsrSample(uv + vec2(-texel.x, -texel.y));
   vec3 n  = FsrSample(uv + vec2(0.0, -texel.y));
@@ -93,8 +107,8 @@ vec3 FsrEasu(vec2 uv) {
 
   vec3 tent = (nw + ne + sw + se) * 0.0625 + (n + w + e + s) * 0.125 + c * 0.25;
 
-  vec2 tapA = alongEdge * texel * 0.5;
-  vec2 tapB = alongEdge * texel * 1.5;
+  highp vec2 tapA = alongEdge * texel * 0.5;
+  highp vec2 tapB = alongEdge * texel * 1.5;
   vec3 dirA1 = FsrSample(uv + tapA);
   vec3 dirA2 = FsrSample(uv - tapA);
   vec3 dirB1 = FsrSample(uv + tapB);
@@ -111,25 +125,25 @@ void main() {
 
 const RCAS_FRAGMENT_SHADER = `#version 300 es
 // FidelityFX FSR 1.0 - RCAS pass (GLSL ES 3.00 re-interpretation, MIT licensed).
-precision highp float;
+precision mediump float;
 
-in vec2 vUV;
+in highp vec2 vUV;
 out vec4 fragColor;
 
 uniform sampler2D uSource;
-uniform vec2 uOutputTexel; // 1.0 / output resolution
-uniform float uSharpness;  // 0.0 .. 1.0
+uniform highp vec2 uOutputTexel; // 1.0 / output resolution
+uniform float uSharpness;        // 0.0 .. 1.0
 
 float FsrLuma(vec3 color) {
   return dot(color, vec3(0.299, 0.587, 0.114));
 }
 
-vec3 FsrSample(vec2 uv) {
-  vec2 clampedUv = clamp(uv, uOutputTexel * 0.5, vec2(1.0) - uOutputTexel * 0.5);
+vec3 FsrSample(highp vec2 uv) {
+  highp vec2 clampedUv = clamp(uv, uOutputTexel * 0.5, vec2(1.0) - uOutputTexel * 0.5);
   return texture(uSource, clampedUv).rgb;
 }
 
-vec3 FsrRcas(vec2 uv) {
+vec3 FsrRcas(highp vec2 uv) {
   vec3 b = FsrSample(uv + vec2(0.0, -uOutputTexel.y));
   vec3 d = FsrSample(uv + vec2(-uOutputTexel.x, 0.0));
   vec3 c = FsrSample(uv);
@@ -163,6 +177,12 @@ void main() {
   fragColor = vec4(FsrRcas(vUV), 1.0);
 }
 `;
+
+export const FSR_SHADERS = {
+  VERTEX_SHADER,
+  EASU_FRAGMENT_SHADER,
+  RCAS_FRAGMENT_SHADER
+};
 
 const MAX_OUTPUT_PIXELS = 3840 * 2160;
 
@@ -217,10 +237,10 @@ function createProgram(gl, vertexSource, fragmentSource) {
 /**
  * Creates a WebGL2 EASU + RCAS upscaler that renders `video` into `canvas`.
  *
- * @param {{ canvas?: HTMLCanvasElement, video?: HTMLVideoElement, sharpness?: number }} options
+ * @param {{ canvas?: HTMLCanvasElement, video?: HTMLVideoElement, sharpness?: number, onUnsupported?: (reason?: string) => void }} options
  * @returns {{ isSupported: boolean, isReady: () => boolean, start: () => void, stop: () => void, setSharpness: (value: number) => void, dispose: () => void }}
  */
-function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
+function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5, gpuProfile = 'igpu', onUnsupported = null } = {}) {
   const api = {
     backend: 'webgl2',
     hasFrame: false,
@@ -257,6 +277,19 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
   let videoFrameHandle = null;
   let animationFrameHandle = null;
   let consecutiveFailures = 0;
+  let unsupportedNotified = false;
+  let resizeObserver = null;
+  let recoveryAttached = false;
+  let lastMediaTime = -1;
+  const isIgpuProfile = String(gpuProfile || 'igpu') === 'igpu';
+  const dprCap = isIgpuProfile ? 1.0 : 1.25;
+  const maxOutputHeight = isIgpuProfile ? 1080 : 1440;
+
+  function notifyUnsupported(reason) {
+    if (unsupportedNotified) return;
+    unsupportedNotified = true;
+    try { onUnsupported?.(reason); } catch {}
+  }
 
   function cancelScheduledFrame() {
     if (videoFrameHandle !== null) {
@@ -274,10 +307,13 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
     if (consecutiveFailures === 1) {
       console.warn('[FSR] Render failed, disabling upscaler:', err?.message || err);
     }
-    if (consecutiveFailures >= 5) {
+    const isPermanent = err?.name === 'SecurityError' || /tainted|security/i.test(String(err?.message || ''));
+    if (isPermanent || consecutiveFailures >= 5) {
       running = false;
       api.isSupported = false;
       cancelScheduledFrame();
+      detachRecoveryListeners();
+      notifyUnsupported(err?.name || 'webgl2-error');
     }
   }
 
@@ -286,6 +322,8 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
     running = false;
     api.isSupported = false;
     cancelScheduledFrame();
+    detachRecoveryListeners();
+    notifyUnsupported('webglcontextlost');
   }
 
   function init() {
@@ -298,12 +336,14 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
         stencil: false,
         premultipliedAlpha: false,
         preserveDrawingBuffer: false,
-        powerPreference: isMobileRuntime() ? 'default' : 'high-performance',
-        desynchronized: true
+        powerPreference: (isMobileRuntime() || isIgpuProfile) ? 'low-power' : 'high-performance',
+        desynchronized: false
       });
       if (!gl) return false;
 
-      easuProgram = createProgram(gl, VERTEX_SHADER, EASU_FRAGMENT_SHADER);
+      // Keep UNPACK_FLIP_Y_WEBGL false (default) to stay on ANGLE's zero-copy video upload path.
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      easuProgram = createProgram(gl, VERTEX_SHADER_FLIP_Y, EASU_FRAGMENT_SHADER);
       rcasProgram = createProgram(gl, VERTEX_SHADER, RCAS_FRAGMENT_SHADER);
 
       easuUniforms.source = gl.getUniformLocation(easuProgram, 'uSource');
@@ -331,7 +371,7 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-      canvas.addEventListener('webglcontextlost', onContextLost, false);
+      canvas.addEventListener?.('webglcontextlost', onContextLost, false);
       initialized = true;
       return true;
     } catch (err) {
@@ -345,14 +385,14 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
   function prepareFrameTargets() {
     const videoWidth = Math.round(video.videoWidth || 0);
     const videoHeight = Math.round(video.videoHeight || 0);
-    if (videoWidth < 2 || videoHeight < 2) return false;
+    if (videoWidth < 2 || videoHeight < 2) return null;
 
-    const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+    const dpr = Math.min(dprCap, Math.max(1, window.devicePixelRatio || 1));
     const visibleHeight = Math.max(
       1,
       Math.round(canvas.clientHeight || video.clientHeight || videoHeight)
     );
-    const wantedHeight = Math.min(2160, Math.round(visibleHeight * dpr));
+    const wantedHeight = Math.min(maxOutputHeight, Math.round(visibleHeight * dpr));
     const scale = Math.max(1, Math.min(2, wantedHeight / videoHeight));
 
     let nextWidth = Math.max(2, Math.round(videoWidth * scale));
@@ -363,13 +403,14 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
       nextHeight = Math.max(2, Math.round(nextHeight * factor));
     }
 
+    let uploadedInPrepare = false;
     if (videoWidth !== sourceWidth || videoHeight !== sourceHeight || !hasSourceTexture) {
       gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, videoWidth, videoHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
       sourceWidth = videoWidth;
       sourceHeight = videoHeight;
       hasSourceTexture = true;
+      uploadedInPrepare = true;
     }
 
     const sizeChanged = nextWidth !== outputWidth || nextHeight !== outputHeight;
@@ -383,7 +424,7 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
         try { gl.deleteTexture(intermediateTexture); } catch {}
       }
       intermediateTexture = gl.createTexture();
-      if (!intermediateTexture) return false;
+      if (!intermediateTexture) return null;
       gl.bindTexture(gl.TEXTURE_2D, intermediateTexture);
       gl.texImage2D(
         gl.TEXTURE_2D, 0, gl.RGBA, outputWidth, outputHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null
@@ -395,7 +436,7 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
 
       if (!intermediateFramebuffer) {
         intermediateFramebuffer = gl.createFramebuffer();
-        if (!intermediateFramebuffer) return false;
+        if (!intermediateFramebuffer) return null;
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, intermediateFramebuffer);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, intermediateTexture, 0);
@@ -406,21 +447,32 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
       }
     }
 
-    return true;
+    return { uploadedInPrepare };
   }
 
-  function renderFrame() {
+  function renderFrame(force = false, mediaTime = null) {
     if (!running || disposed || !initialized || !gl) return;
+    if (!video || (video.readyState !== undefined && video.readyState < 2)) return;
+    const frameTime = typeof mediaTime === 'number' && Number.isFinite(mediaTime)
+      ? mediaTime
+      : (typeof video.currentTime === 'number' ? video.currentTime : -1);
+    if (!force && api.hasFrame && frameTime >= 0 && frameTime === lastMediaTime && video.paused) {
+      return;
+    }
     try {
-      if (!prepareFrameTargets()) return;
+      const prep = prepareFrameTargets();
+      if (!prep) return;
 
-      // Per-frame upload: allocate once, then texSubImage2D straight from the video.
-      gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      // Per-frame upload: allocate once, then texSubImage2D straight from the video (zero-copy path).
+      if (!prep.uploadedInPrepare) {
+        gl.bindTexture(gl.TEXTURE_2D, sourceTexture);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      }
 
-      // Pass 1 - EASU into the intermediate render target (output resolution).
-      gl.bindFramebuffer(gl.FRAMEBUFFER, intermediateFramebuffer);
+      const skipRcas = currentSharpness <= 0.01;
+
+      // Pass 1 - EASU into the intermediate render target (or directly to screen if RCAS is skipped).
+      gl.bindFramebuffer(gl.FRAMEBUFFER, skipRcas ? null : intermediateFramebuffer);
       gl.viewport(0, 0, outputWidth, outputHeight);
       gl.useProgram(easuProgram);
       gl.activeTexture(gl.TEXTURE0);
@@ -429,17 +481,20 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
       if (easuUniforms.sourceTexel) gl.uniform2f(easuUniforms.sourceTexel, 1 / sourceWidth, 1 / sourceHeight);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-      // Pass 2 - RCAS into the visible canvas.
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, outputWidth, outputHeight);
-      gl.useProgram(rcasProgram);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, intermediateTexture);
-      if (rcasUniforms.source) gl.uniform1i(rcasUniforms.source, 0);
-      if (rcasUniforms.outputTexel) gl.uniform2f(rcasUniforms.outputTexel, 1 / outputWidth, 1 / outputHeight);
-      if (rcasUniforms.sharpness) gl.uniform1f(rcasUniforms.sharpness, currentSharpness);
-      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      if (!skipRcas) {
+        // Pass 2 - RCAS into the visible canvas.
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, outputWidth, outputHeight);
+        gl.useProgram(rcasProgram);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, intermediateTexture);
+        if (rcasUniforms.source) gl.uniform1i(rcasUniforms.source, 0);
+        if (rcasUniforms.outputTexel) gl.uniform2f(rcasUniforms.outputTexel, 1 / outputWidth, 1 / outputHeight);
+        if (rcasUniforms.sharpness) gl.uniform1f(rcasUniforms.sharpness, currentSharpness);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
 
+      lastMediaTime = frameTime;
       api.hasFrame = true;
       consecutiveFailures = 0;
     } catch (err) {
@@ -449,34 +504,85 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
 
   function scheduleNextFrame() {
     if (!running || disposed) return;
+    if (videoFrameHandle !== null || animationFrameHandle !== null) return;
     if (typeof video.requestVideoFrameCallback === 'function') {
-      videoFrameHandle = video.requestVideoFrameCallback(() => {
+      videoFrameHandle = video.requestVideoFrameCallback((_now, metadata) => {
         videoFrameHandle = null;
-        renderFrame();
+        renderFrame(false, metadata?.mediaTime);
         scheduleNextFrame();
       });
       return;
     }
     animationFrameHandle = requestAnimationFrame(() => {
       animationFrameHandle = null;
-      renderFrame();
+      renderFrame(false);
       scheduleNextFrame();
     });
   }
 
+  const handleRecovery = () => {
+    if (!running || disposed) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    lastMediaTime = -1;
+    renderFrame(true);
+    if (videoFrameHandle === null && animationFrameHandle === null) {
+      scheduleNextFrame();
+    }
+  };
+
+  function attachRecoveryListeners() {
+    if (recoveryAttached) return;
+    recoveryAttached = true;
+    video.addEventListener?.('seeked', handleRecovery);
+    video.addEventListener?.('playing', handleRecovery);
+    video.addEventListener?.('play', handleRecovery);
+    video.addEventListener?.('loadeddata', handleRecovery);
+    if (typeof document !== 'undefined') {
+      document.addEventListener?.('visibilitychange', handleRecovery);
+    }
+    if (typeof ResizeObserver !== 'undefined' && canvas) {
+      try {
+        resizeObserver = new ResizeObserver(() => {
+          if (running && !disposed) renderFrame();
+        });
+        resizeObserver.observe(canvas);
+      } catch {}
+    }
+  }
+
+  function detachRecoveryListeners() {
+    if (!recoveryAttached) return;
+    recoveryAttached = false;
+    video.removeEventListener?.('seeked', handleRecovery);
+    video.removeEventListener?.('playing', handleRecovery);
+    video.removeEventListener?.('play', handleRecovery);
+    video.removeEventListener?.('loadeddata', handleRecovery);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener?.('visibilitychange', handleRecovery);
+    }
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch {}
+      resizeObserver = null;
+    }
+  }
+
   api.setSharpness = (value) => {
     currentSharpness = clamp01(value);
+    lastMediaTime = -1;
+    if (running && !disposed) renderFrame(true);
   };
 
   api.start = () => {
     if (disposed || running) return;
     if (!initialized && !init()) {
       api.isSupported = false;
+      notifyUnsupported('webgl2-init-failed');
       return;
     }
     api.isSupported = true;
     running = true;
     consecutiveFailures = 0;
+    attachRecoveryListeners();
     renderFrame();
     scheduleNextFrame();
   };
@@ -484,13 +590,14 @@ function createWebGlFsrUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
   api.stop = () => {
     running = false;
     cancelScheduledFrame();
+    detachRecoveryListeners();
   };
 
   api.dispose = () => {
     if (disposed) return;
     disposed = true;
     try { api.stop(); } catch {}
-    try { canvas.removeEventListener('webglcontextlost', onContextLost, false); } catch {}
+    try { canvas.removeEventListener?.('webglcontextlost', onContextLost, false); } catch {}
 
     if (gl) {
       try { if (sourceTexture) gl.deleteTexture(sourceTexture); } catch {}
@@ -538,6 +645,15 @@ function isMobileRuntime() {
   } catch {
     return false;
   }
+}
+
+function isAppleWebKit() {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  const platform = navigator.platform || '';
+  const isIOS = /iPhone|iPod|iPad/i.test(ua) || (platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+  const isSafariWebKit = /AppleWebKit/i.test(ua) && !/Chrome|CriOS|Chromium|Edg|EdgiOS|Firefox|FxiOS|Electron/i.test(ua);
+  return isIOS || isSafariWebKit;
 }
 
 /**
@@ -592,13 +708,17 @@ export function detectFsrBackend({ video = null } = {}) {
   return 'none';
 }
 
-function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
+function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5, onUnsupported = null } = {}) {
   let ctx = null;
   let running = false;
   let disposed = false;
+  let videoFrameHandle = null;
   let rafId = null;
   let lastDrawAt = 0;
   let currentSharpness = Math.min(1, Math.max(0, Number(sharpness) || 0));
+  let unsupportedNotified = false;
+  let recoveryAttached = false;
+  let resizeObserver = null;
   const mobile = isMobileRuntime();
   const maxOutputHeight = mobile ? 1080 : 1440;
   const dprCap = mobile ? 1.25 : 1.5;
@@ -614,6 +734,23 @@ function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
     dispose: () => {}
   };
 
+  function notifyUnsupported(reason) {
+    if (unsupportedNotified) return;
+    unsupportedNotified = true;
+    try { onUnsupported?.(reason); } catch {}
+  }
+
+  function cancelScheduledFrame() {
+    if (videoFrameHandle !== null) {
+      try { video?.cancelVideoFrameCallback?.(videoFrameHandle); } catch {}
+      videoFrameHandle = null;
+    }
+    if (rafId !== null) {
+      try { cancelAnimationFrame(rafId); } catch {}
+      rafId = null;
+    }
+  }
+
   function applyFilter() {
     if (!canvas) return;
     const contrast = 1 + currentSharpness * 0.18;
@@ -627,7 +764,7 @@ function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
     const vw = Math.round(video?.videoWidth || 0);
     const vh = Math.round(video?.videoHeight || 0);
     if (vw < 2 || vh < 2) return false;
-    const dpr = Math.min(dprCap, Math.max(1, window.devicePixelRatio || 1));
+    const dpr = Math.min(dprCap, Math.max(1, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1));
     const visibleHeight = Math.max(1, Math.round(canvas.clientHeight || video.clientHeight || vh));
     const wantedHeight = Math.min(maxOutputHeight, Math.round(visibleHeight * dpr));
     const scale = Math.max(1, Math.min(2, wantedHeight / vh));
@@ -638,31 +775,102 @@ function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
     return true;
   }
 
-  function draw(now = 0) {
-    if (!running || disposed || !ctx) return;
-    if (now - lastDrawAt >= frameIntervalMs) {
-      lastDrawAt = now;
-      try {
-        if (sizeTargets() && video && video.readyState >= 2) {
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = 'high';
-          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          api.hasFrame = true;
-        }
-      } catch {
-        // CORS-tainted video / iOS canvas limit: stop the fallback and restore native video.
-        api.isSupported = false;
-        api.hasFrame = false;
-        running = false;
-        try { canvas.style.filter = 'none'; } catch {}
-        return;
-      }
+  function drawFrame(now = 0, bypassThrottle = false) {
+    if (!running || disposed || !ctx) return true;
+    if (!bypassThrottle && now - lastDrawAt < frameIntervalMs) {
+      return true;
     }
-    if (running && !disposed) rafId = requestAnimationFrame(draw);
+    lastDrawAt = now;
+    try {
+      if (sizeTargets() && video && video.readyState >= 2) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        api.hasFrame = true;
+      }
+      return true;
+    } catch (err) {
+      // CORS-tainted video / iOS canvas limit: stop the fallback and restore native video.
+      api.isSupported = false;
+      api.hasFrame = false;
+      running = false;
+      cancelScheduledFrame();
+      detachRecoveryListeners();
+      try { canvas.style.filter = 'none'; } catch {}
+      notifyUnsupported(err?.name || 'canvas2d-error');
+      return false;
+    }
+  }
+
+  function scheduleNextFrame() {
+    if (!running || disposed) return;
+    if (videoFrameHandle !== null || rafId !== null) return;
+    if (video && typeof video.requestVideoFrameCallback === 'function') {
+      videoFrameHandle = video.requestVideoFrameCallback((now) => {
+        videoFrameHandle = null;
+        if (drawFrame(now || 0, true)) {
+          scheduleNextFrame();
+        }
+      });
+      return;
+    }
+    rafId = requestAnimationFrame((now) => {
+      rafId = null;
+      if (drawFrame(now || 0, false)) {
+        scheduleNextFrame();
+      }
+    });
+  }
+
+  const handleRecovery = () => {
+    if (!running || disposed) return;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    drawFrame(typeof performance !== 'undefined' ? performance.now() : 0, true);
+    if (videoFrameHandle === null && rafId === null) {
+      scheduleNextFrame();
+    }
+  };
+
+  function attachRecoveryListeners() {
+    if (recoveryAttached) return;
+    recoveryAttached = true;
+    video?.addEventListener?.('seeked', handleRecovery);
+    video?.addEventListener?.('playing', handleRecovery);
+    video?.addEventListener?.('play', handleRecovery);
+    video?.addEventListener?.('loadeddata', handleRecovery);
+    if (typeof document !== 'undefined') {
+      document.addEventListener?.('visibilitychange', handleRecovery);
+    }
+    if (typeof ResizeObserver !== 'undefined' && canvas) {
+      try {
+        resizeObserver = new ResizeObserver(() => {
+          if (running && !disposed) {
+            drawFrame(typeof performance !== 'undefined' ? performance.now() : 0, true);
+          }
+        });
+        resizeObserver.observe(canvas);
+      } catch {}
+    }
+  }
+
+  function detachRecoveryListeners() {
+    if (!recoveryAttached) return;
+    recoveryAttached = false;
+    video?.removeEventListener?.('seeked', handleRecovery);
+    video?.removeEventListener?.('playing', handleRecovery);
+    video?.removeEventListener?.('play', handleRecovery);
+    video?.removeEventListener?.('loadeddata', handleRecovery);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener?.('visibilitychange', handleRecovery);
+    }
+    if (resizeObserver) {
+      try { resizeObserver.disconnect(); } catch {}
+      resizeObserver = null;
+    }
   }
 
   try {
-    ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+    ctx = canvas.getContext('2d', { alpha: false, desynchronized: false });
     api.isSupported = Boolean(ctx);
   } catch {
     api.isSupported = false;
@@ -678,15 +886,15 @@ function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
     if (disposed || running || !ctx) return;
     running = true;
     applyFilter();
-    rafId = requestAnimationFrame(draw);
+    attachRecoveryListeners();
+    drawFrame(typeof performance !== 'undefined' ? performance.now() : 0, true);
+    scheduleNextFrame();
   };
 
   api.stop = () => {
     running = false;
-    if (rafId !== null) {
-      try { cancelAnimationFrame(rafId); } catch {}
-      rafId = null;
-    }
+    cancelScheduledFrame();
+    detachRecoveryListeners();
   };
 
   api.dispose = () => {
@@ -709,17 +917,17 @@ function createCanvas2dUpscaler({ canvas, video, sharpness = 0.5 } = {}) {
  * Tier 2: Canvas2D high-quality upscale + CSS sharpening ("FSR Lite"; iOS/Android-safe).
  * Tier 3: unsupported (caller keeps the native <video> visible and shows a notice).
  */
-export function createFsrUpscaler({ canvas, video, sharpness = 0.5, forceBackend = '' } = {}) {
+export function createFsrUpscaler({ canvas, video, sharpness = 0.5, gpuProfile = 'igpu', forceBackend = '', onUnsupported = null } = {}) {
   const backend = forceBackend || detectFsrBackend({ video });
 
   if (backend === 'webgl2') {
-    const webgl = createWebGlFsrUpscaler({ canvas, video, sharpness });
+    const webgl = createWebGlFsrUpscaler({ canvas, video, sharpness, gpuProfile, onUnsupported });
     if (webgl.isSupported) return webgl;
     try { webgl.dispose(); } catch {}
   }
 
   if (backend === 'canvas2d' || backend === 'webgl2') {
-    const fallback = createCanvas2dUpscaler({ canvas, video, sharpness });
+    const fallback = createCanvas2dUpscaler({ canvas, video, sharpness, onUnsupported });
     if (fallback.isSupported) return fallback;
     try { fallback.dispose(); } catch {}
   }

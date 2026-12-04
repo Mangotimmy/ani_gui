@@ -7,16 +7,36 @@ import { createTranslator } from '../../utils/i18n.js';
 import { pickTitle, formatAirTime } from '../../utils/schedule.js';
 import { formatEpisode } from '../../utils/i18nSchedule.js';
 
-export default function MarqueeTicker({
+function MarqueeTicker({
   items = [],
   speed = 40, // seconds for one loop
   pauseOnHover = true,
+  paused = false,
   className = '',
   currentLang = 'zh-TW',
   isContainer = false,
   todayAiring = [],
   onOpenAnime
 }) {
+  const containerRef = React.useRef(null);
+  const [isInView, setIsInView] = React.useState(true);
+
+  React.useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0]) {
+          setIsInView(Boolean(entries[0].isIntersecting));
+        }
+      },
+      { threshold: 0 }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const isAnimationActive = !paused && isInView;
   // Multilingual announcements
   const defaultItems = React.useMemo(() => {
     if (currentLang === 'ja') {
@@ -110,7 +130,8 @@ export default function MarqueeTicker({
 
   return (
     <div 
-      className={`relative w-full overflow-hidden bg-[#0c0c10]/95 backdrop-blur-md border-b border-white/[0.06] py-2 sm:py-2.5 select-none ${className}`}
+      ref={containerRef}
+      className={`relative w-full overflow-hidden bg-[#0c0c10] border-b border-white/[0.06] py-2 sm:py-2.5 select-none ${className}`}
       role="region"
       aria-label={t('todayAiring')}
     >
@@ -129,7 +150,9 @@ export default function MarqueeTicker({
         style={{
           animationDuration: `${loopSeconds}s`,
           animationTimingFunction: 'linear',
-          animationIterationCount: 'infinite'
+          animationIterationCount: 'infinite',
+          animationPlayState: isAnimationActive ? 'running' : 'paused',
+          willChange: isAnimationActive ? 'transform' : 'auto'
         }}
       >
         {renderPass('item-a', false)}
@@ -139,3 +162,5 @@ export default function MarqueeTicker({
     </div>
   );
 }
+
+export default React.memo(MarqueeTicker);

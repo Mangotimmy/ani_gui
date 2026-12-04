@@ -79,7 +79,7 @@
 
 /* Card Zoom & Glow Effect */
 .card-hover-effect {
-  transition-property: transform, box-shadow;
+  transition-property: transform, box-shadow, border-color;
   transition-duration: 0.3s;
   transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
 }
@@ -97,22 +97,22 @@
 
 @utility animate-marquee {
   animation: marquee 35s linear infinite;
-  will-change: transform;
 }
 
 .animate-marquee {
   animation: marquee 35s linear infinite;
-  will-change: transform;
 }
 
 .animate-marquee:hover {
   animation-play-state: paused;
+  will-change: auto !important;
 }
 
 /* Reduced motion: ticker becomes a static, scrollable row */
 @media (prefers-reduced-motion: reduce) {
   .animate-marquee {
     animation: none !important;
+    will-change: auto !important;
   }
   .ticker-track {
     overflow-x: auto;
@@ -138,7 +138,7 @@
 
 /* Anchored targets and focused elements must never land under the fixed header. */
 html {
-  scroll-padding-top: 96px;
+  scroll-padding-top: calc(var(--titlebar-h, 0px) + var(--navbar-h, 64px) + 16px);
 }
 
 /* Scroll containers inside menus/dialogs must not scroll the page behind them. */
@@ -216,17 +216,9 @@ body.desktop-shell-mac .desktop-titlebar {
   color: rgba(255, 255, 255, 0.5);
 }
 
-/* Push the fixed app chrome below the native title-bar overlay. */
+/* Push the fixed app chrome below the native title-bar overlay.
+   <main> top offset is driven dynamically by --chrome-top-h (measured from header bottom). */
 body.desktop-shell .app-header {
-  top: var(--titlebar-h);
-}
-body.desktop-shell main {
-  padding-top: var(--titlebar-h);
-}
-body.desktop-shell .marquee-offset {
-  padding-top: calc(58px + var(--titlebar-h));
-}
-body.desktop-shell .desktop-titlebar ~ .app-header {
   top: var(--titlebar-h);
 }
 
@@ -371,6 +363,7 @@ body.aniflix-pause-animations *::after {
 
 body.aniflix-pause-animations .animate-marquee {
   animation-play-state: paused !important;
+  will-change: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {

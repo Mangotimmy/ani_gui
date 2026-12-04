@@ -7,24 +7,24 @@ import os from 'os';
  * Converts ASS/SSA subtitle content to standard WebVTT
  */
 export function assToVtt(assContent) {
-  const lines = assContent.split(/\r?\n/);
+  const lines = String(assContent || '').replace(/^\uFEFF/, '').split(/\r?\n/);
   const cues = [];
   let inEvents = false;
-  let formatKeys = ['Start', 'End', 'Text'];
+  let formatKeys = ['start', 'end', 'text'];
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed.startsWith('[Events]')) {
-      inEvents = true;
+    if (/^\[[^\]]+\]$/.test(trimmed)) {
+      inEvents = /^\[events\]$/i.test(trimmed);
       continue;
     }
-    if (inEvents && trimmed.startsWith('Format:')) {
-      formatKeys = trimmed.replace(/^Format:\s*/, '').split(',').map(k => k.trim());
+    if (inEvents && /^Format:/i.test(trimmed)) {
+      formatKeys = trimmed.replace(/^Format:\s*/i, '').split(',').map(k => k.trim().toLowerCase());
       continue;
     }
-    if (inEvents && (trimmed.startsWith('Dialogue:') || trimmed.startsWith('Comment:'))) {
-      if (trimmed.startsWith('Comment:')) continue;
-      const rawValues = trimmed.replace(/^Dialogue:\s*/, '');
+    if (inEvents && /^(?:Dialogue|Comment):/i.test(trimmed)) {
+      if (/^Comment:/i.test(trimmed)) continue;
+      const rawValues = trimmed.replace(/^Dialogue:\s*/i, '');
       const commaLimit = formatKeys.length - 1;
       let parts = [];
       let cur = '';
@@ -38,19 +38,19 @@ export function assToVtt(assContent) {
       }
       parts.push(cur.trim());
 
-      const startIdx = formatKeys.indexOf('Start');
-      const endIdx = formatKeys.indexOf('End');
-      const textIdx = formatKeys.indexOf('Text') !== -1 ? formatKeys.indexOf('Text') : parts.length - 1;
+      const startIdx = formatKeys.indexOf('start');
+      const endIdx = formatKeys.indexOf('end');
+      const textIdx = formatKeys.indexOf('text') !== -1 ? formatKeys.indexOf('text') : parts.length - 1;
 
       if (startIdx !== -1 && endIdx !== -1 && parts[startIdx] && parts[endIdx]) {
         const toVttTime = (t) => {
-          const p = t.split(':');
+          const p = String(t).trim().split(':');
           if (p.length === 3) {
-            const h = p[0].padStart(2, '0');
-            const m = p[1].padStart(2, '0');
-            const secParts = p[2].split('.');
-            const s = secParts[0].padStart(2, '0');
-            const ms = (secParts[1] || '0').padEnd(3, '0').slice(0, 3);
+            const h = p[0].trim().padStart(2, '0');
+            const m = p[1].trim().padStart(2, '0');
+            const secParts = p[2].trim().split(/[.,]/);
+            const s = secParts[0].trim().padStart(2, '0');
+            const ms = (secParts[1] || '0').trim().padEnd(3, '0').slice(0, 3);
             return `${h}:${m}:${s}.${ms}`;
           }
           return t;
@@ -74,12 +74,26 @@ export function assToVtt(assContent) {
 }
 
 /**
+ * Normalizes a single WebVTT/SRT timing line (containing `-->`) so all timestamps
+ * use zero-padded `HH:MM:SS.mmm` (comma -> dot, 1-2 digit hours -> 2 digits, 1-3+ digit ms -> 3 digits).
+ */
+export function normalizeVttTimingLine(line) {
+  const str = String(line || '');
+  if (!str.includes('-->')) return str;
+  return str
+    .replace(/(\d{1,2}):(\d{1,2}):(\d{1,2})[.,](\d{1,6})/g, (_, h, m, s, ms) => {
+      return `${h.padStart(2, '0')}:${m.padStart(2, '0')}:${s.padStart(2, '0')}.${ms.padEnd(3, '0').slice(0, 3)}`;
+    })
+    .replace(/(?<![:\d])(\d{1,2}):(\d{2})[.,](\d{1,6})(?!\d)/g, (_, m, s, ms) => {
+      return `00:${m.padStart(2, '0')}:${s}.${ms.padEnd(3, '0').slice(0, 3)}`;
+    });
+}
+
+/**
  * Converts SRT subtitle content to WebVTT
  */
 export function srtToVtt(srtContent) {
-  return 'WEBVTT\n\n' + srtContent
-    .replace(/\r\n|\r/g, '\n')
-    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
+  return ensureWebVtt(srtContent);
 }
 
 // ---------------------------------------------------------------------------
@@ -89,13 +103,49 @@ export function srtToVtt(srtContent) {
 
 /** WebVTT is the only format <track> accepts, so every subtitle passes through here. */
 export function ensureWebVtt(content) {
-  const text = String(content || '')
+  const raw = String(content || '')
     .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
-    // SRT comma millisecond separators are invalid in WebVTT.
-    .replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, '$1.$2');
-  if (/^\s*WEBVTT/i.test(text)) return text;
-  return 'WEBVTT\n\n' + text.replace(/^\s+/, '');
+    .replace(/^[\uFEFF\s]+/, '');
+
+  if (!raw) return 'WEBVTT\n\n';
+
+  const lines = raw.split('\n').map(line => (line.includes('-->') ? normalizeVttTimingLine(line) : line));
+
+  if (/^WEBVTT(?:$|[ \t])/i.test(lines[0])) {
+    // Ensure uppercase WEBVTT at byte 0 while preserving optional header text on line 0.
+    lines[0] = 'WEBVTT' + lines[0].slice(6);
+
+    // Preserve header metadata lines (e.g. X-TIMESTAMP-MAP, Kind:, Language:) immediately
+    // following WEBVTT, and guarantee a blank line before cues/NOTE/STYLE/REGION blocks.
+    let headerEnd = 0;
+    for (let i = 1; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (trimmed === '') {
+        return lines.join('\n');
+      }
+      const nextLine = lines[i + 1] || '';
+      const isMetadataLine =
+        !trimmed.includes('-->') &&
+        !/^(?:NOTE|STYLE|REGION)\b/i.test(trimmed) &&
+        (
+          /^X-TIMESTAMP-MAP\s*=/i.test(trimmed) ||
+          /^(?:Kind|Language|Comment)\s*:/i.test(trimmed) ||
+          (/^[A-Za-z][A-Za-z0-9_-]*\s*:/.test(trimmed) && !nextLine.includes('-->'))
+        );
+      if (isMetadataLine) {
+        headerEnd = i;
+        continue;
+      }
+      break;
+    }
+
+    // No blank line separated the header from cues/blocks — insert one.
+    lines.splice(headerEnd + 1, 0, '');
+    return lines.join('\n');
+  }
+
+  return 'WEBVTT\n\n' + lines.join('\n');
 }
 
 /**

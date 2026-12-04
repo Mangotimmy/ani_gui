@@ -63,6 +63,8 @@ contextBridge.exposeInMainWorld('aniflixDesktop', {
     relaunch: () => ipcRenderer.invoke('desktop:relaunch'),
     setAutoLaunch: (enabled) => ipcRenderer.invoke('desktop:set-auto-launch', enabled),
     getAutoLaunch: () => ipcRenderer.invoke('desktop:get-auto-launch'),
+    /** Live Chromium GPU feature status & active decode profile. */
+    getGpuStatus: () => ipcRenderer.invoke('desktop:get-gpu-status'),
     /** Tray menu actions: 'play-pause' | 'downloads'. Returns an unsubscribe fn. */
     onTrayAction: (callback) => subscribe('desktop:tray-action', callback),
     onWindowHidden: (callback) => subscribe('desktop:window-hidden', callback),
