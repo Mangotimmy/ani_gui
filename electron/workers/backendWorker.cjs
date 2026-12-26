@@ -187,10 +187,48 @@ async function boot() {
   console.log(`[backendWorker] Backend server loaded from ${serverEntry}`);
 }
 
+const RECOVERABLE_STREAM_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  'ERR_STREAM_PREMATURE_CLOSE',
+  'ERR_STREAM_DESTROYED',
+  'ECONNABORTED',
+  'ECANCELED'
+]);
+
+function formatMemoryUsage() {
+  try {
+    const m = process.memoryUsage();
+    const mb = (n) => `${Math.round((n || 0) / (1024 * 1024))}MB`;
+    return `rss=${mb(m.rss)} heap=${mb(m.heapUsed)}/${mb(m.heapTotal)} ext=${mb(m.external)}`;
+  } catch {
+    return 'mem=unknown';
+  }
+}
+
 process.on('unhandledRejection', (reason) => {
   // The server has always tolerated stray rejections; keep the worker alive and log instead
   // of letting the utility process die and trigger a main-process respawn storm.
-  console.error('[backendWorker] Unhandled rejection:', reason && reason.stack ? reason.stack : reason);
+  console.error(
+    `[backendWorker] Unhandled rejection (${formatMemoryUsage()}):`,
+    reason && reason.stack ? reason.stack : reason
+  );
+});
+
+process.on('uncaughtException', (err) => {
+  const code = err && err.code ? String(err.code) : '';
+  const message = err && err.message ? err.message : String(err);
+  const stack = err && err.stack ? err.stack : message;
+  console.error(`[backendWorker] Uncaught exception [${code || 'NO_CODE'}] (${formatMemoryUsage()}):`, stack);
+
+  // Transient broken-pipe / aborted-stream errors from client disconnects must not kill
+  // the entire embedded backend and interrupt active playback.
+  if (RECOVERABLE_STREAM_ERROR_CODES.has(code)) {
+    return;
+  }
+
+  post({ type: 'fatal', error: `Uncaught exception: ${message}` });
+  setTimeout(() => process.exit(1), 100);
 });
 
 boot().catch((err) => {

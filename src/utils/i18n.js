@@ -71,6 +71,8 @@ export const translations = {
 
     // Detail Modal
     overview: 'Overview',
+    showMore: 'Show more',
+    showLess: 'Show less',
     episodesTab: 'Episodes',
     trailersTab: 'Official Trailers (PV)',
     themesTab: 'Themes (OP / ED)',
@@ -206,6 +208,8 @@ export const translations = {
 
     // Detail Modal
     overview: '劇情簡介',
+    showMore: '展開全文',
+    showLess: '收起全文',
     episodesTab: '劇集列表',
     trailersTab: '官方預告 (PV)',
     themesTab: '片頭片尾曲 (OP / ED)',
@@ -341,6 +345,8 @@ export const translations = {
 
     // Detail Modal
     overview: '剧情简介',
+    showMore: '展开全文',
+    showLess: '收起全文',
     episodesTab: '剧集列表',
     trailersTab: '官方预告 (PV)',
     themesTab: '片头片尾曲 (OP / ED)',
@@ -476,6 +482,8 @@ export const translations = {
 
     // Detail Modal
     overview: 'あらすじ',
+    showMore: '全文を表示',
+    showLess: '折りたたむ',
     episodesTab: 'エピソード一覧',
     trailersTab: '公式PV・予告編',
     themesTab: '主題歌 (OP / ED)',

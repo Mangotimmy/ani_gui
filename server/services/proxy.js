@@ -201,9 +201,16 @@ export async function handleProxyStream(req, res) {
       headers['Range'] = req.headers.range;
     }
 
+    const upstreamAbort = new AbortController();
+    const onPreStreamClose = () => {
+      if (!res.writableEnded) upstreamAbort.abort();
+    };
+    req.on('close', onPreStreamClose);
+
     const upstreamRes = await fetch(targetUrl, {
       headers,
-      redirect: 'follow'
+      redirect: 'follow',
+      signal: upstreamAbort.signal
     });
 
     if (!upstreamRes.ok && upstreamRes.status !== 206) {
@@ -327,8 +334,9 @@ export async function handleProxyStream(req, res) {
     res.status(upstreamRes.status);
 
     // Stream and cache segment simultaneously (only cache complete 200 OK responses, not 206 Partial Content)
-    if (req.method === 'HEAD') {
-      try { upstreamRes.body?.cancel?.(); } catch {}
+    if (req.method === 'HEAD' || !upstreamRes.body) {
+      try { await upstreamRes.body?.cancel?.(); } catch {}
+      req.off('close', onPreStreamClose);
       return res.end();
     }
 
@@ -340,38 +348,72 @@ export async function handleProxyStream(req, res) {
     const shouldCache = upstreamRes.status === 200 && !req.headers.range &&
                         !isM3U8 && !isSubtitle && !isKeyExt && !tooLargeToCache;
 
+    req.off('close', onPreStreamClose);
+
     if (shouldCache) {
       const cacheFilePath = mediaCache.getSegmentPath(targetUrl);
-      const tempFilePath = `${cacheFilePath}.${Date.now()}.tmp`;
+      const tempFilePath = `${cacheFilePath}.${process.pid}.${Date.now()}.tmp`;
       const fileWriteStream = fs.createWriteStream(tempFilePath);
+      const unlinkTemp = () => {
+        try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch {}
+      };
 
       let isAborted = false;
+      let cleanedUp = false;
+
+      const abortBoth = () => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        isAborted = true;
+        upstreamAbort.abort();
+        try { nodeStream.unpipe(res); } catch {}
+        try { nodeStream.unpipe(fileWriteStream); } catch {}
+        try { nodeStream.destroy(); } catch {}
+        try { fileWriteStream.destroy(); } catch {}
+      };
+
       req.on('close', () => {
         if (!res.writableEnded) {
-          isAborted = true;
+          abortBoth();
         }
-        nodeStream.destroy();
+      });
+
+      res.on('error', () => {
+        abortBoth();
+      });
+
+      fileWriteStream.once('close', () => {
+        if (isAborted) {
+          unlinkTemp();
+        }
       });
 
       fileWriteStream.on('finish', () => {
         if (!isAborted) {
           try {
             fs.renameSync(tempFilePath, cacheFilePath);
-            mediaCache.evictOldSegmentsIfNeeded();
-          } catch {}
+            mediaCache.scheduleEviction();
+          } catch {
+            unlinkTemp();
+          }
         } else {
-          try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch {}
+          unlinkTemp();
         }
       });
 
       fileWriteStream.on('error', () => {
-        try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch {}
+        isAborted = true;
+        try { nodeStream.unpipe(fileWriteStream); } catch {}
+        try { fileWriteStream.destroy(); } catch {}
       });
 
-      nodeStream.on('error', (err) => {
-        try { if (fs.existsSync(tempFilePath)) fs.unlinkSync(tempFilePath); } catch {}
+      nodeStream.on('error', () => {
+        isAborted = true;
+        try { fileWriteStream.destroy(); } catch {}
         if (!res.headersSent) {
-          res.status(500).end();
+          res.status(502).end();
+        } else {
+          try { res.end(); } catch {}
         }
       });
 
@@ -380,13 +422,26 @@ export async function handleProxyStream(req, res) {
       // Tee to disk cache file
       nodeStream.pipe(fileWriteStream);
     } else {
+      const abortUpstream = () => {
+        upstreamAbort.abort();
+        try { nodeStream.destroy(); } catch {}
+      };
+
       req.on('close', () => {
-        nodeStream.destroy();
+        if (!res.writableEnded) {
+          abortUpstream();
+        }
       });
 
-      nodeStream.on('error', (err) => {
+      res.on('error', () => {
+        abortUpstream();
+      });
+
+      nodeStream.on('error', () => {
         if (!res.headersSent) {
-          res.status(500).end();
+          res.status(502).end();
+        } else {
+          try { res.end(); } catch {}
         }
       });
 
@@ -394,6 +449,12 @@ export async function handleProxyStream(req, res) {
     }
 
   } catch (err) {
+    if (err?.name === 'AbortError' || req.destroyed) {
+      if (!res.writableEnded) {
+        try { res.end(); } catch {}
+      }
+      return;
+    }
     console.error(`[Proxy] Failed to proxy stream for ${targetUrl}:`, err.message);
     if (!res.headersSent) {
       res.status(500).json({ error: err.message });
@@ -456,25 +517,41 @@ export async function handleProxyImage(req, res) {
       res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
       res.setHeader('X-Cache-Status', 'HIT');
       if (req.method === 'HEAD') return res.status(200).end();
-      return fs.createReadStream(cached.filePath).pipe(res);
+      const readStream = fs.createReadStream(cached.filePath);
+      req.on('close', () => readStream.destroy());
+      res.on('error', () => readStream.destroy());
+      readStream.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+        else try { res.end(); } catch {}
+      });
+      return readStream.pipe(res);
     }
 
     // 3. Fetch upstream and stream it through while teeing to the disk cache
+    const imageAbort = new AbortController();
+    const onImageReqClose = () => {
+      if (!res.writableEnded) imageAbort.abort();
+    };
+    req.on('close', onImageReqClose);
+
     let upstreamRes = await fetch(effectiveTargetUrl, {
       headers: {
         'User-Agent': DEFAULT_USER_AGENT,
         'Accept': acceptHeader
-      }
+      },
+      signal: imageAbort.signal
     });
 
     // Fallback to original URL if rewritten WebP/AVIF returned 404
     if (!upstreamRes.ok && effectiveTargetUrl !== targetUrl) {
+      try { await upstreamRes.body?.cancel?.(); } catch {}
       effectiveTargetUrl = targetUrl;
       upstreamRes = await fetch(effectiveTargetUrl, {
         headers: {
           'User-Agent': DEFAULT_USER_AGENT,
           'Accept': 'image/*,*/*;q=0.8'
-        }
+        },
+        signal: imageAbort.signal
       });
     }
 
@@ -509,30 +586,55 @@ export async function handleProxyImage(req, res) {
     const nodeStream = Readable.fromWeb(upstreamRes.body);
     const tempPath = `${mediaCache.getImagePath(targetUrl, requestedFormat)}.${process.pid}.${Date.now()}.tmp`;
     const fileStream = fs.createWriteStream(tempPath);
+    const unlinkTemp = () => {
+      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+    };
     let aborted = false;
+
+    req.off('close', onImageReqClose);
+
+    const abortImageStreams = () => {
+      if (aborted) return;
+      aborted = true;
+      imageAbort.abort();
+      try { nodeStream.unpipe(res); } catch {}
+      try { nodeStream.unpipe(fileStream); } catch {}
+      try { nodeStream.destroy(); } catch {}
+      try { fileStream.destroy(); } catch {}
+    };
 
     nodeStream.on('error', () => {
       aborted = true;
       try { fileStream.destroy(); } catch {}
-      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
       if (!res.headersSent) res.status(502).end();
+      else try { res.end(); } catch {}
     });
 
     req.on('close', () => {
       if (!res.writableEnded) {
-        aborted = true;
-        nodeStream.destroy();
-        try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+        abortImageStreams();
       }
+    });
+
+    res.on('error', () => {
+      abortImageStreams();
+    });
+
+    fileStream.once('close', () => {
+      if (aborted) unlinkTemp();
     });
 
     fileStream.on('error', () => {
       aborted = true;
-      try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+      try { nodeStream.unpipe(fileStream); } catch {}
+      try { fileStream.destroy(); } catch {}
     });
 
     fileStream.on('finish', () => {
-      if (aborted) return;
+      if (aborted) {
+        unlinkTemp();
+        return;
+      }
       mediaCache.commitImageTemp(targetUrl, tempPath, contentType, requestedFormat);
     });
 
@@ -542,6 +644,12 @@ export async function handleProxyImage(req, res) {
     return nodeStream.pipe(res);
 
   } catch (err) {
+    if (err?.name === 'AbortError' || req.destroyed) {
+      if (!res.writableEnded) {
+        try { res.end(); } catch {}
+      }
+      return;
+    }
     console.warn(`[ProxyImage] Failed for ${targetUrl}:`, err.message);
     if (!res.headersSent) {
       res.status(500).json({ error: err.message });

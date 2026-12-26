@@ -66,7 +66,7 @@ export default function DetailModal({
   const [isLoadingMedia, setIsLoadingMedia] = useState(false);
 
   // Chinese Metadata & Synopsis
-  const [chineseInfo, setChineseInfo] = useState(null);
+  const [chineseInfoRaw, setChineseInfo] = useState(null);
   const [isLoadingChinese, setIsLoadingChinese] = useState(false);
   const [synopsisLang, setSynopsisLang] = useState('zh'); // 'zh' (Traditional Chinese) | 'orig' (Original English)
   const [chineseRefresh, setChineseRefresh] = useState(0);
@@ -95,24 +95,36 @@ export default function DetailModal({
   }, []);
 
   const activeAnime = useMemo(() => {
+    // Both of these belong to one specific anime. When the sheet is reused for another one they
+    // are still the previous anime's values for a frame, and merging them blindly painted the
+    // old show's title/synopsis/genres onto the new page (and fed them to the Chinese-metadata
+    // request, which then cached them under the new id).
+    const sameAnime = (a, b) => a && b && String(a.id) === String(b.id);
+    const details = sameAnime(detailedAnime, anime) ? detailedAnime : null;
+    const info = sameAnime(chineseInfoRaw, anime) || (chineseInfoRaw && !chineseInfoRaw.id) ? chineseInfoRaw : null;
     const merged = {
       ...(anime || {}),
-      ...(detailedAnime || {}),
-      titleZh: chineseInfo?.titleZh || anime?.titleZh || detailedAnime?.titleZh
+      ...(details || {}),
+      titleZh: info?.titleZh || anime?.titleZh || details?.titleZh
     };
     // If detailedAnime came from a stale fallback without an upcoming episode,
     // keep the caller's (e.g. fresh schedule) future nextAiringEpisode while still ongoing.
     if (
-      detailedAnime &&
-      detailedAnime.status !== 'FINISHED' &&
-      detailedAnime.status !== 'CANCELLED' &&
-      !getActiveNextAiring(detailedAnime, nowSec)
+      details &&
+      details.status !== 'FINISHED' &&
+      details.status !== 'CANCELLED' &&
+      !getActiveNextAiring(details, nowSec)
     ) {
       const callerNext = getActiveNextAiring(anime, nowSec);
       if (callerNext) merged.nextAiringEpisode = callerNext;
     }
     return merged;
-  }, [anime, detailedAnime, chineseInfo, nowSec]);
+  }, [anime, detailedAnime, chineseInfoRaw, nowSec]);
+
+  // Chinese title/synopsis may only be shown for the anime it was resolved for.
+  const chineseInfo = chineseInfoRaw && (!chineseInfoRaw.id || String(chineseInfoRaw.id) === String(anime?.id))
+    ? chineseInfoRaw
+    : null;
 
   const title = activeAnime.title?.english || activeAnime.title?.romaji || activeAnime.title?.native || 'Anime Details';
   const nativeTitle = activeAnime.title?.native;
@@ -297,24 +309,45 @@ export default function DetailModal({
   }, [anime?.id, hideR18]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 3. Fetch Chinese metadata & translation
+  // Every title/description sent here becomes the server's input for *this id*, so the request
+  // must be issued for inputs that belong together, and re-issued once the authoritative record
+  // replaces a partial caller object. `chineseRequestRef` makes that exact and duplicate-free.
+  const chineseRequestRef = useRef({ id: null, key: null, ok: false });
+  const chineseInputs = [
+    activeAnime.title?.romaji || '',
+    activeAnime.title?.native || '',
+    activeAnime.title?.english || '',
+    activeAnime.description || ''
+  ].join('\u0001');
+
   useEffect(() => {
     const targetId = anime?.id;
     if (!targetId) return undefined;
     const controller = new AbortController();
 
-    setIsLoadingChinese(true);
     const romaji = activeAnime.title?.romaji || '';
     const native = activeAnime.title?.native || '';
     const english = activeAnime.title?.english || '';
     const desc = activeAnime.description?.replace(/<[^>]*>/g, '') || '';
     const targetLang = currentLang === 'zh-CN' ? 'zh-CN' : 'zh-TW';
 
+    const idKey = String(targetId);
+    const requestKey = `${targetLang}\u0001${romaji}\u0001${native}\u0001${english}\u0001${desc}`;
+    const previous = chineseRequestRef.current;
+    if (!chineseRefresh && previous.ok && previous.id === idKey && previous.key === requestKey) {
+      return undefined; // this id was already resolved from exactly these inputs
+    }
+    chineseRequestRef.current = { id: idKey, key: requestKey, ok: false };
+
+    setIsLoadingChinese(true);
     const refreshParam = chineseRefresh > 0 ? `&refresh=${chineseRefresh}` : '';
     fetchJsonWithRetry(`/api/anime/${targetId}/chinese-info?romaji=${encodeURIComponent(romaji)}&native=${encodeURIComponent(native)}&english=${encodeURIComponent(english)}&description=${encodeURIComponent(desc)}&lang=${targetLang}${refreshParam}`, { signal: controller.signal }, { retries: 1, retryDelayMs: 700 })
       .then(d => {
-        if (latestAnimeIdRef.current === targetId && d.success) {
-          setChineseInfo(d);
-        }
+        if (latestAnimeIdRef.current !== targetId || !d?.success) return;
+        // A response is only valid for the anime it names.
+        if (d.id !== undefined && d.id !== null && String(d.id) !== idKey) return;
+        chineseRequestRef.current = { id: idKey, key: requestKey, ok: true };
+        setChineseInfo(d);
       })
       .catch(e => {
         if (e?.name !== 'AbortError') console.warn('Chinese info fetch error:', e);
@@ -324,7 +357,7 @@ export default function DetailModal({
       });
 
     return () => controller.abort();
-  }, [anime?.id, Boolean(activeAnime?.description), currentLang, chineseRefresh]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [anime?.id, chineseInputs, currentLang, chineseRefresh]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 4. Fetch BitTorrent / Magnet releases across all alias candidates
   const loadTorrents = async (force = false, explicitQuery = null, { signal, targetId = anime?.id } = {}) => {

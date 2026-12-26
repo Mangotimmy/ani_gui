@@ -227,6 +227,40 @@ async function json(path, opts) {
   ok('chinese info reports translation state honestly', honest, 'summaryOk=' + d.summaryOk + ' summaryZh=' + JSON.stringify((d.summaryZh || '').slice(0, 24)));
 }
 
+// ---- 15. Chinese metadata is bound to its own anime (regression: mixed-up detail page)
+// A detail page used to be able to show another series' Chinese name and synopsis: the
+// chinese-info endpoint derived them from whatever titles/description the caller sent and
+// cached the result per AniList id. Once the record is known server-side, caller values for a
+// different show must be ignored - and never cached.
+{
+  const id = 20954; // Koe no Katachi / A Silent Voice
+  await json('/api/anime/' + id); // make the server hold this anime's record
+
+  const foreignNative = '南鎌倉高校女子自転車部 特別編「きたよ、台湾!!」';
+  const foreignDesc = 'A Hunter is one who travels the world doing all sorts of dangerous tasks. From capturing criminals to searching deep within uncharted lands for any lost treasure, Gon is a young boy whose father disappeared long ago; he is a Hunter too and takes the Hunter Exam to find him.';
+  const path = `/api/anime/${id}/chinese-info?romaji=&native=${encodeURIComponent(foreignNative)}&english=&description=${encodeURIComponent(foreignDesc)}&lang=zh-TW&refresh=1`;
+
+  const poisoned = await json(path);
+  const text = `${poisoned.data?.titleZh || ''} ${poisoned.data?.summaryZh || ''}`;
+  ok(
+    'chinese-info ignores another anime\'s titles/synopsis',
+    poisoned.data?.success === true && !/南鎌|獵人|小傑|Hunter/.test(text),
+    `titleZh=${JSON.stringify((poisoned.data?.titleZh || '').slice(0, 20))} summaryZh=${JSON.stringify((poisoned.data?.summaryZh || '').slice(0, 20))}`
+  );
+  ok(
+    'chinese-info still resolves the requested anime',
+    poisoned.data?.titleOk === true && /聲之形|声之形|A Silent Voice/.test(poisoned.data?.titleZh || ''),
+    `titleZh=${poisoned.data?.titleZh}`
+  );
+
+  const repeat = await json(path.replace('&refresh=1', ''));
+  ok(
+    'chinese-info is stable across repeated calls',
+    repeat.data?.titleZh === poisoned.data?.titleZh && repeat.data?.summaryZh === poisoned.data?.summaryZh,
+    `titleZh=${repeat.data?.titleZh}`
+  );
+}
+
 const failed = results.filter(r => !r.pass);
 console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
 if (failed.length > 0) process.exitCode = 1;

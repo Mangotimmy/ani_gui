@@ -32,6 +32,10 @@ for (const dir of [SEGMENTS_DIR, IMAGES_DIR, SUBTITLES_DIR]) {
   }
 }
 
+let evictionTimer = null;
+let evictionRunning = false;
+let lastEvictionAt = 0;
+
 function hashUrl(url) {
   return crypto.createHash('sha256').update(String(url)).digest('hex').slice(0, 32);
 }
@@ -221,9 +225,26 @@ export const mediaCache = {
   },
 
   /**
+   * Schedule throttled eviction off the hot streaming path (at most once per minute).
+   */
+  scheduleEviction(minIntervalMs = 60000) {
+    if (evictionTimer || evictionRunning) return;
+    const elapsed = Date.now() - lastEvictionAt;
+    const delay = Math.max(1000, minIntervalMs - elapsed);
+    evictionTimer = setTimeout(() => {
+      evictionTimer = null;
+      this.evictOldSegmentsIfNeeded();
+    }, delay);
+    if (typeof evictionTimer.unref === 'function') evictionTimer.unref();
+  },
+
+  /**
    * Evict oldest segments if cache exceeds max size.
    */
   evictOldSegmentsIfNeeded() {
+    if (evictionRunning) return;
+    evictionRunning = true;
+    lastEvictionAt = Date.now();
     try {
       if (!fs.existsSync(SEGMENTS_DIR)) return;
       const files = fs.readdirSync(SEGMENTS_DIR).filter(f => f.endsWith('.ts'));
@@ -264,6 +285,8 @@ export const mediaCache = {
       }
     } catch (e) {
       console.warn('[MediaCache] Eviction error:', e.message);
+    } finally {
+      evictionRunning = false;
     }
   },
 

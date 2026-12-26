@@ -7,6 +7,8 @@
 //
 // It is deliberately conservative: two parallel upstream downloads, a small bounded queue,
 // no retries, and it never blocks a user request.
+import fs from 'fs';
+import { Readable } from 'stream';
 import { mediaCache } from './mediaCache.js';
 
 const DEFAULT_USER_AGENT =
@@ -14,6 +16,11 @@ const DEFAULT_USER_AGENT =
 
 const MAX_CONCURRENT = Number(process.env.ANIFLIX_PREFETCH_CONCURRENCY || 2);
 const MAX_QUEUE = Number(process.env.ANIFLIX_PREFETCH_QUEUE || 48);
+// Keep background prefetch bounded to HLS segment sizes rather than buffering large MP4s in RAM.
+const MAX_PREFETCH_SEGMENT_BYTES = Math.min(
+  mediaCache.maxSingleFileBytes,
+  Number(process.env.ANIFLIX_PREFETCH_MAX_BYTES || 32 * 1024 * 1024)
+);
 
 const queue = [];
 const queued = new Set();
@@ -49,6 +56,10 @@ function pump() {
 async function download({ url, referer, cookies }) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 20000);
+  const tempPath = `${mediaCache.getSegmentPath(url)}.${process.pid}.${Date.now()}.prefetch.tmp`;
+  const unlinkTemp = () => {
+    try { if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath); } catch {}
+  };
   try {
     const res = await fetch(url, {
       headers: {
@@ -59,14 +70,62 @@ async function download({ url, referer, cookies }) {
       },
       signal: controller.signal
     });
-    if (!res.ok) return;
+    if (!res.ok || !res.body) {
+      try { await res.body?.cancel?.(); } catch {}
+      return;
+    }
     const contentLength = Number(res.headers.get('content-length') || 0);
-    if (contentLength > mediaCache.maxSingleFileBytes) return;
-    const buffer = Buffer.from(await res.arrayBuffer());
-    if (!buffer.length || buffer.length > mediaCache.maxSingleFileBytes) return;
-    mediaCache.saveSegmentBuffer(url, buffer);
+    if (contentLength > MAX_PREFETCH_SEGMENT_BYTES) {
+      try { await res.body?.cancel?.(); } catch {}
+      return;
+    }
+
+    // Stream directly to disk with a strict byte cap instead of buffering in V8/Node RAM.
+    const nodeStream = Readable.fromWeb(res.body);
+    const fileStream = fs.createWriteStream(tempPath);
+    let bytesWritten = 0;
+    let failed = false;
+
+    await new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+
+      const fail = () => {
+        if (failed) return;
+        failed = true;
+        controller.abort();
+        try { nodeStream.unpipe(fileStream); } catch {}
+        try { nodeStream.destroy(); } catch {}
+        try { fileStream.destroy(); } catch {}
+      };
+
+      nodeStream.on('data', (chunk) => {
+        bytesWritten += chunk.length;
+        if (bytesWritten > MAX_PREFETCH_SEGMENT_BYTES) {
+          fail();
+        }
+      });
+      nodeStream.on('error', () => fail());
+      fileStream.on('error', () => fail());
+      fileStream.once('close', () => {
+        if (failed || bytesWritten === 0) {
+          unlinkTemp();
+        } else {
+          mediaCache.commitSegmentTemp(url, tempPath);
+          mediaCache.scheduleEviction();
+        }
+        done();
+      });
+
+      nodeStream.pipe(fileStream);
+    });
   } catch {
     // Prefetch is best-effort: a failure must never surface to the user.
+    unlinkTemp();
   } finally {
     clearTimeout(timeout);
   }
@@ -128,9 +187,9 @@ export async function prefetchFromPlaylistText(text, baseUrl, { referer, cookies
 }
 
 export async function prefetchPlaylist(playlistUrl, { referer, cookies, limit = 6 } = {}) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
     const res = await fetch(playlistUrl, {
       headers: {
         'User-Agent': DEFAULT_USER_AGENT,
@@ -140,8 +199,10 @@ export async function prefetchPlaylist(playlistUrl, { referer, cookies, limit = 
       },
       signal: controller.signal
     });
-    clearTimeout(timeout);
-    if (!res.ok) return 0;
+    if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
+      return 0;
+    }
     const text = await res.text();
     const baseUrl = res.url || playlistUrl;
     const { isMaster, uris } = parsePlaylistLines(text);
@@ -157,6 +218,8 @@ export async function prefetchPlaylist(playlistUrl, { referer, cookies, limit = 
     return prefetchSegments(absolute.slice(0, limit), { referer, cookies });
   } catch {
     return 0;
+  } finally {
+    clearTimeout(timeout);
   }
 }
 

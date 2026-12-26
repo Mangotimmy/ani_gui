@@ -682,6 +682,7 @@ export default function VideoPlayer({
   const seekbarRef = useRef(null);
   const previewVideoRef = useRef(null);
   const previewHlsRef = useRef(null);
+  const [previewActivated, setPreviewActivated] = useState(false);
   const [previewReady, setPreviewReady] = useState(false);
   const [isPreviewLoading, setIsPreviewLoading] = useState(false);
   const pendingPreviewSeekRef = useRef(null);
@@ -2007,10 +2008,23 @@ export default function VideoPlayer({
     };
   }, [streamUrl, rawStreamUrl, mediaType]);
 
-  // Setup Preview HLS instance for hover thumbnail seekbar
+  // Reset lazy hover-preview activation when switching streams/episodes.
+  useEffect(() => {
+    setPreviewActivated(false);
+  }, [streamUrl]);
+
+  // Activate hover-preview HLS only after the user interacts with the seekbar,
+  // avoiding a second simultaneous proxy stream during passive playback.
+  useEffect(() => {
+    if ((isHoveringSeekbar || isScrubbing) && !previewActivated && streamUrl && !isEmbedSource) {
+      setPreviewActivated(true);
+    }
+  }, [isHoveringSeekbar, isScrubbing, previewActivated, streamUrl, isEmbedSource]);
+
+  // Setup Preview HLS instance for hover thumbnail seekbar (lazy on first hover/scrub)
   useEffect(() => {
     const previewVideo = previewVideoRef.current;
-    if (!previewVideo || !streamUrl || isEmbedSource) {
+    if (!previewActivated || !previewVideo || !streamUrl || isEmbedSource) {
       if (previewHlsRef.current) {
         previewHlsRef.current.destroy();
         previewHlsRef.current = null;
@@ -2100,18 +2114,18 @@ export default function VideoPlayer({
         previewHlsRef.current = null;
       }
     };
-  }, [streamUrl, referer, mediaType]);
+  }, [previewActivated, streamUrl, referer, mediaType]);
 
-  // Keep preview video in sync with real stream playback position when idle
+  // Keep preview video in sync with real stream playback position when idle (only once activated)
   useEffect(() => {
-    if (videoRef.current && previewVideoRef.current && !isHoveringSeekbar && !isScrubbing) {
+    if (previewActivated && previewReady && videoRef.current && previewVideoRef.current && !isHoveringSeekbar && !isScrubbing) {
       try {
         if (Math.abs(previewVideoRef.current.currentTime - currentTime) > 5) {
           previewVideoRef.current.currentTime = currentTime;
         }
       } catch {}
     }
-  }, [currentTime, isHoveringSeekbar, isScrubbing]);
+  }, [previewActivated, previewReady, currentTime, isHoveringSeekbar, isScrubbing]);
 
   // Tracks that can actually be attached to <video> (some sources list an embedded /
   // hardcoded track with an empty URL, which would otherwise render <track src=""> and

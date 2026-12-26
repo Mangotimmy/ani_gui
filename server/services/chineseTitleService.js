@@ -196,6 +196,22 @@ function normalizeTitle(str) {
   return decodeEntities(str).toLowerCase().replace(/[^a-z0-9]/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
+/**
+ * Fingerprint component. Unlike `normalizeTitle` (a Latin-only key used by the title dictionary)
+ * this keeps CJK letters: stripping them collapsed every Japanese/Chinese title to the empty
+ * string, which made the "does this cached translation belong to this anime?" check vacuous for
+ * exactly the titles this service exists for.
+ */
+function normalizeFingerprintPart(str) {
+  if (!str) return '';
+  return decodeEntities(str)
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /** Base-name normalisation for Japanese comparison (season markers removed; the air date separates seasons). */
 function normalizeJp(str) {
   if (!str) return '';
@@ -267,15 +283,51 @@ export function normalizeZhSeason(zh, season) {
 /** Stable fingerprint of an anime built from its own core titles (synonyms are not dependable). */
 export function titleFingerprint(anime) {
   return [anime?.title?.native, anime?.title?.romaji, anime?.title?.english]
+    .map(normalizeFingerprintPart)
+    .filter(Boolean)
+    .join('|');
+}
+
+/**
+ * Fingerprint used before CJK titles were kept. Entries written by that version are still
+ * valid for the anime they were resolved for, so they are accepted (never when they would
+ * collapse to "" - that was the value every Japanese title produced, i.e. no check at all).
+ */
+function legacyTitleFingerprint(anime) {
+  return [anime?.title?.native, anime?.title?.romaji, anime?.title?.english]
     .map(normalizeTitle)
     .filter(Boolean)
     .join('|');
 }
 
+/** True when a stored key was produced for this anime (current or legacy fingerprint). */
+function keyBelongsToAnime(key, anime) {
+  if (!key) return false;
+  if (key === titleFingerprint(anime)) return true;
+  const legacy = legacyTitleFingerprint(anime);
+  return Boolean(legacy) && key === legacy;
+}
+
 /** A cached translation may only be used when it was resolved for this very anime. */
 function entryMatchesAnime(entry, anime) {
   if (!entry || !entry.key) return false;
-  return entry.key === titleFingerprint(anime);
+  return keyBelongsToAnime(entry.key, anime);
+}
+
+/** Same check for callers outside this module (metadata.js). */
+export function entryBelongsToAnime(entry, anime) {
+  return entryMatchesAnime(entry, anime);
+}
+
+/**
+ * Loose identity check between two title sets: true when they share at least one title.
+ * Used to tell "the caller described a completely different show" apart from "the caller used
+ * one of this anime's known synonyms", which is normal and must not be treated as an anomaly.
+ */
+export function titlesShareIdentity(a, b) {
+  const parts = (t) => [t?.native, t?.romaji, t?.english].map(normalizeFingerprintPart).filter(Boolean);
+  const other = new Set(parts(b));
+  return parts(a).some((title) => other.has(title));
 }
 
 // Exact-match dictionary (normalised key -> entry)
@@ -697,7 +749,7 @@ function applyEntry(anime, zh) {
   const fingerprint = titleFingerprint(anime);
   const storedKey = anime?.titleZhKey;
   const hasStored = !!(anime?.titleZhTW || anime?.titleZhCN || anime?.titleZh);
-  if (hasStored && storedKey && storedKey === fingerprint) {
+  if (hasStored && keyBelongsToAnime(storedKey, anime)) {
     return { ...base, titleZhKey: fingerprint, titleZhStatus: 'ok' };
   }
   if (hasStored) {

@@ -3,7 +3,7 @@ import './dnsFallback.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as OpenCC from 'opencc-js';
-import { enrichWithChineseTitles, enrichWithChineseTitlesAsync, resolveTitleZh, setMachineTranslator, getCachedTitleEntry } from './chineseTitleService.js';
+import { enrichWithChineseTitles, enrichWithChineseTitlesAsync, resolveTitleZh, setMachineTranslator, getCachedTitleEntry, titleFingerprint, entryBelongsToAnime, titlesShareIdentity } from './chineseTitleService.js';
 import { BoundedCache } from './cache.js';
 import { DATA_DIR } from './paths.js';
 import { lookupAlias, getCachedSearch, setCachedSearch, getCachedAnimeDetails, getCachedAnimeDetailsEntry, setCachedAnimeDetails } from './db.js';
@@ -2244,10 +2244,48 @@ function persistSummaryCache() {
   if (typeof summarySaveTimer.unref === 'function') summarySaveTimer.unref();
 }
 
+/** Stable fingerprint of a text, used to tie every cached value to the exact input it came from. */
+function fingerprintText(text) {
+  const s = String(text || '');
+  let hash = 5381;
+  for (let i = 0; i < s.length; i++) hash = ((hash * 33) ^ s.charCodeAt(i)) >>> 0;
+  return `${hash.toString(36)}:${s.length}`;
+}
+
+/** Canonical form of a source synopsis: callers disagree on HTML/whitespace, the hash must not. */
+function normalizeSourceText(text) {
+  return String(text || '')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0*39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * The record this server already holds for an id. Identity of an anime never depends on what a
+ * caller claims it is, so the Chinese-title/synopsis endpoint resolves against this first.
+ */
+function knownAnimeRecord(animeId) {
+  const numId = parseInt(animeId, 10);
+  if (!numId || Number.isNaN(numId)) return null;
+  const inMemory = detailsCache.get(numId);
+  if (inMemory && inMemory.title) return inMemory;
+  const stored = getCachedAnimeDetails(numId, 0); // ignore TTL: identity does not expire
+  return stored && stored.title ? stored : null;
+}
+
 function getDiskSummary(animeId, lang, description = '') {
   const entry = loadSummaryDiskCache()[`${animeId}_${lang}`];
   if (!entry || !entry.text) return '';
   if (Date.now() - (entry.at || 0) > SUMMARY_TTL_MS) return '';
+  // A translated synopsis is only reusable for the very description it was translated from.
+  // Entries written before provenance was tracked cannot be verified, so they are never used:
+  // that is how a foreign show's synopsis used to resurface for this anime for 30 days.
+  if (!entry.srcHash || entry.srcHash !== fingerprintText(description)) return '';
   // Invalidate stubs or short author notes when a real description is available
   if (description && description.length > 30) {
     if (entry.text.length < 70 && description.length >= 70) return '';
@@ -2256,8 +2294,13 @@ function getDiskSummary(animeId, lang, description = '') {
   return entry.text;
 }
 
-function setDiskSummary(animeId, lang, text) {
-  loadSummaryDiskCache()[`${animeId}_${lang}`] = { text, at: Date.now() };
+function setDiskSummary(animeId, lang, text, sourceText = '') {
+  loadSummaryDiskCache()[`${animeId}_${lang}`] = {
+    v: 2,
+    text,
+    at: Date.now(),
+    srcHash: fingerprintText(sourceText)
+  };
   persistSummaryCache();
 }
 
@@ -2271,13 +2314,56 @@ function looksChinese(text) {
 }
 
 export async function getAnimeChineseInfo(animeId, { romaji = '', native = '', english = '', description = '', refresh = false } = {}, targetLang = 'zh-TW') {
-  const cacheKey = `${animeId}_${targetLang}`;
+  // ---- identity guard -----------------------------------------------------
+  // The Chinese name and synopsis of an anime used to be derived from whatever titles and
+  // description the caller sent, then cached per AniList id. One call carrying another show's
+  // values (a stale object in the UI, a relation card, a reused modal) therefore replaced this
+  // anime's Chinese title AND synopsis with that other show's text for the whole cache
+  // lifetime - the detail page showed a totally different series while every AniList field
+  // stayed correct. Identity now comes from the record this server already holds for the id;
+  // caller strings are only a fallback for ids it has never seen.
+  const record = knownAnimeRecord(animeId);
+  const recordTitle = record?.title && (record.title.native || record.title.romaji || record.title.english)
+    ? record.title
+    : null;
+  const recordDesc = normalizeSourceText(record?.description);
+
+  let titles = { romaji, native, english };
+  if (recordTitle) {
+    const claimedTitles = [native, romaji, english].filter(Boolean);
+    if (claimedTitles.length > 0 && !titlesShareIdentity(titles, recordTitle)) {
+      const shown = native || english || romaji;
+      console.warn(`[Metadata] chinese-info ${animeId}: ignoring caller title "${String(shown).slice(0, 60)}" (does not belong to this anime).`);
+    }
+    titles = {
+      romaji: recordTitle.romaji || '',
+      native: recordTitle.native || '',
+      english: recordTitle.english || ''
+    };
+  }
+
+  let sourceDesc = recordDesc;
+  if (!sourceDesc) sourceDesc = normalizeSourceText(description);
+  else {
+    // The caller often sends the same synopsis with HTML tags stripped, so compare loosely.
+    const loose = (s) => normalizeSourceText(s).replace(/[^\p{L}\p{N}]+/gu, '').slice(0, 200);
+    const claimedDesc = loose(description);
+    if (claimedDesc && claimedDesc !== loose(recordDesc)) {
+      console.warn(`[Metadata] chinese-info ${animeId}: ignoring a caller synopsis that does not belong to this anime.`);
+    }
+  }
+
+  const searchTitle = titles.native || titles.romaji || titles.english;
+  const anime = { id: animeId, title: titles };
+  const canonicalTitleKey = titleFingerprint(anime);
+  // Everything cached is keyed by the exact inputs it was derived from, so a value resolved for
+  // other titles / a different description can never be served (or persisted) for this id.
+  const cacheKey = `${animeId}_${targetLang}_${canonicalTitleKey}_${fingerprintText(sourceDesc)}`;
   if (!refresh && chineseInfoCache.has(cacheKey)) {
     return chineseInfoCache.get(cacheKey);
   }
 
-  const searchTitle = native || romaji || english;
-  if (!searchTitle) {
+  if (!searchTitle && !sourceDesc) {
     return { id: animeId, titleZh: '', summaryZh: '', titleOk: false, summaryOk: false };
   }
 
@@ -2285,13 +2371,14 @@ export async function getAnimeChineseInfo(animeId, { romaji = '', native = '', e
   // -> machine translation. The raw Bangumi "first search hit" is deliberately NOT used any
   // more: it was unvalidated, could belong to a different show/season, and it overrode the
   // correctly resolved title in the UI (chineseInfo.titleZh wins over the precomputed one).
-  const anime = { id: animeId, title: { romaji, native, english } };
   let entry = null;
   try {
     entry = await resolveTitleZh(anime);
   } catch (err) {
     console.warn(`[Metadata] Failed to resolve Chinese title for ${searchTitle}:`, err.message);
   }
+  // Defence in depth: a translation resolved for different titles is not this anime's name.
+  if (entry && !entryBelongsToAnime(entry, anime)) entry = null;
 
   const titleZh = entry ? (targetLang === 'zh-CN' ? entry.cn : entry.tw) : '';
 
@@ -2302,7 +2389,7 @@ export async function getAnimeChineseInfo(animeId, { romaji = '', native = '', e
   let summaryZh = '';
   let summaryOk = false;
 
-  const rawDesc = typeof description === 'string' ? description.trim() : '';
+  const rawDesc = sourceDesc;
 
   if (rawDesc) {
     if (looksChinese(rawDesc)) {
@@ -2325,7 +2412,7 @@ export async function getAnimeChineseInfo(animeId, { romaji = '', native = '', e
           if (translated && translated.trim()) {
             summaryZh = translated.trim();
             summaryOk = true;
-            setDiskSummary(animeId, targetLang, summaryZh);
+            setDiskSummary(animeId, targetLang, summaryZh, rawDesc);
           }
         } catch (err) {
           console.warn(`[Metadata] Translation error for ${searchTitle}:`, err.message);

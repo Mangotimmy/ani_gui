@@ -440,6 +440,10 @@ let backendReusedExternal = false;
 let backendErrorPageShown = false;
 let targetLoadStarted = false;
 let pendingTargetLoad = false;
+let lastAppUrl = null;
+let rendererCrashTimes = [];
+const RENDERER_RECOVERY_WINDOW_MS = 60000;
+const RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
 
 function resetOwnedBackendReady() {
   let resolveReady;
@@ -478,10 +482,20 @@ function waitForOwnedBackend(timeoutMs) {
     .finally(() => { if (timer) clearTimeout(timer); });
 }
 
-// execArgv: never forward a debugger port to the backend utility process.
-const WORKER_EXEC_ARGV = process.execArgv.filter(
-  arg => !/^--(inspect|inspect-brk|remote-debugging-port)/.test(arg)
-);
+// execArgv: never forward a debugger port to the backend utility process, and ensure
+// the streaming proxy worker has enough V8 heap headroom (at least 1024 MB) even when
+// the renderer uses the compact 512 MB default.
+function resolveWorkerExecArgv() {
+  const filtered = process.execArgv.filter(
+    arg => !/^--(inspect|inspect-brk|remote-debugging-port|max-old-space-size)/.test(arg)
+  );
+  const configuredMb = Number(appSettings.maxV8HeapMB);
+  const workerHeapMb = Number.isFinite(configuredMb) && configuredMb > 1024
+    ? Math.round(configuredMb)
+    : 1024;
+  filtered.push(`--max-old-space-size=${workerHeapMb}`);
+  return filtered;
+}
 
 // --- Small shared helpers -----------------------------------------------------------
 function sendToRenderer(channel, payload) {
@@ -543,6 +557,17 @@ function resolveTrayIcon() {
 
 function getTargetUrl() {
   return process.env.ANIFLIX_SERVER_URL || `http://${BACKEND_HOST}:${PORT}`;
+}
+
+function isAppOriginUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const candidate = new URL(rawUrl);
+    const target = new URL(getTargetUrl());
+    return candidate.origin === target.origin;
+  } catch {
+    return false;
+  }
 }
 
 // Check if the local backend is answering HTTP requests.
@@ -871,7 +896,7 @@ function spawnBackendWorker() {
   try {
     child = utilityProcess.fork(workerPath, [], {
       env: buildWorkerEnv(),
-      execArgv: WORKER_EXEC_ARGV,
+      execArgv: resolveWorkerExecArgv(),
       stdio: 'pipe',
       serviceName: WORKER_SERVICE_NAME
     });
@@ -1062,15 +1087,16 @@ function showBackendErrorPage(message = '') {
   return true;
 }
 
-function loadBackendTarget(win = mainWindow) {
+function loadBackendTarget(win = mainWindow, overrideUrl = null) {
   if (!win || win.isDestroyed()) return false;
+  const destination = (overrideUrl && isAppOriginUrl(overrideUrl)) ? overrideUrl : getTargetUrl();
   pendingTargetLoad = false;
   if (!targetLoadStarted) {
     targetLoadStarted = true;
-    attachLoadRetry(win, getTargetUrl());
+    attachLoadRetry(win, destination);
     return true;
   }
-  win.loadURL(getTargetUrl()).catch((err) => {
+  win.loadURL(destination).catch((err) => {
     console.error('Could not load AniFlix target:', err.message);
   });
   return true;
@@ -1079,8 +1105,9 @@ function loadBackendTarget(win = mainWindow) {
 function recoverFromBackendError() {
   if (!backendErrorPageShown || !mainWindow || mainWindow.isDestroyed()) return;
   backendErrorPageShown = false;
-  console.log(`[backend] Owned backend recovered; loading ${getTargetUrl()}`);
-  loadBackendTarget(mainWindow);
+  const restoreUrl = (lastAppUrl && isAppOriginUrl(lastAppUrl)) ? lastAppUrl : getTargetUrl();
+  console.log(`[backend] Owned backend recovered; loading ${restoreUrl}`);
+  loadBackendTarget(mainWindow, restoreUrl);
 }
 
 function applyUiScale(win) {
@@ -1096,15 +1123,16 @@ function applyUiScale(win) {
 function attachLoadRetry(win, targetUrl, maxAttempts = 120) {
   let attempts = 0;
   let retryTimer = null;
+  let initialLoadComplete = false;
 
   const load = () => {
-    if (!win || win.isDestroyed()) return;
+    if (!win || win.isDestroyed() || initialLoadComplete) return;
     // Failures are handled by did-fail-load, which schedules the next attempt.
     win.loadURL(targetUrl).catch(() => {});
   };
 
-  win.webContents.on('did-fail-load', (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
-    if (!isMainFrame) return;
+  const onFailLoad = (_event, errorCode, errorDescription, _validatedURL, isMainFrame) => {
+    if (!isMainFrame || initialLoadComplete) return;
     if (errorCode === -3) return; // ERR_ABORTED: the navigation was superseded, not broken.
     if (isQuitting || win.isDestroyed()) return;
 
@@ -1121,11 +1149,26 @@ function attachLoadRetry(win, targetUrl, maxAttempts = 120) {
       retryTimer = null;
       load();
     }, 500);
-  });
+  };
 
-  win.webContents.on('did-finish-load', () => {
+  const onFinishLoad = () => {
+    if (win.isDestroyed()) return;
+    const loadedUrl = win.webContents.getURL();
+    if (!isAppOriginUrl(loadedUrl)) return;
+    initialLoadComplete = true;
     attempts = 0;
-  });
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    // Disarm startup retry once the app has loaded so later transient errors cannot
+    // force-navigate the user back to '/'.
+    win.webContents.removeListener('did-fail-load', onFailLoad);
+    win.webContents.removeListener('did-finish-load', onFinishLoad);
+  };
+
+  win.webContents.on('did-fail-load', onFailLoad);
+  win.webContents.on('did-finish-load', onFinishLoad);
 
   load();
 }
@@ -1808,6 +1851,47 @@ function createWindow(options = {}) {
     if (safetyTimer.unref) safetyTimer.unref();
   }
 
+  // Track the current in-app URL so recovery restores the active anime/episode route.
+  const rememberAppUrl = (_event, url) => {
+    if (isAppOriginUrl(url)) {
+      lastAppUrl = url;
+    }
+  };
+  win.webContents.on('did-navigate', rememberAppUrl);
+  win.webContents.on('did-navigate-in-page', rememberAppUrl);
+
+  // Prevent third-party/embed frame-busting scripts from hijacking the main window.
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAppOriginUrl(url) || String(url || '').startsWith('file:')) return;
+    console.warn(`[window] Blocked external main-frame navigation to: ${url}`);
+    appendBackendLog('window', `Blocked external main-frame navigation to: ${url}`);
+    event.preventDefault();
+  });
+
+  // Log renderer crashes and recover safely (bounded to avoid infinite reload loops).
+  win.webContents.on('render-process-gone', (_event, details) => {
+    const reason = details?.reason || 'unknown';
+    const exitCode = details?.exitCode;
+    const msg = `Renderer process gone (reason=${reason}, exitCode=${exitCode})`;
+    console.error(`[window] ${msg}`);
+    appendBackendLog('renderer', msg);
+    if (isQuitting || win.isDestroyed() || reason === 'clean-exit') return;
+
+    const now = Date.now();
+    rendererCrashTimes = rendererCrashTimes.filter(ts => now - ts < RENDERER_RECOVERY_WINDOW_MS);
+    if (rendererCrashTimes.length >= RENDERER_RECOVERY_MAX_ATTEMPTS) {
+      showBackendErrorPage(`介面程序連續異常中止 (${reason})，已停止自動重新載入。`);
+      return;
+    }
+    rendererCrashTimes.push(now);
+    const restoreUrl = (lastAppUrl && isAppOriginUrl(lastAppUrl)) ? lastAppUrl : getTargetUrl();
+    setTimeout(() => {
+      if (!isQuitting && !win.isDestroyed()) {
+        win.loadURL(restoreUrl).catch(() => {});
+      }
+    }, 800);
+  });
+
   // Open external links (like github) in default browser.
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (url.startsWith('http:') || url.startsWith('https:')) {
@@ -1953,6 +2037,13 @@ app.on('before-quit', (event) => {
   }
 
   killBackendWorker();
+});
+
+app.on('child-process-gone', (_event, details) => {
+  if (!details) return;
+  const msg = `Child process gone (type=${details.type}, reason=${details.reason}, exitCode=${details.exitCode}, name=${details.serviceName || details.name || ''})`;
+  console.warn(`[electron] ${msg}`);
+  appendBackendLog('child-process', msg);
 });
 
 app.on('window-all-closed', () => {

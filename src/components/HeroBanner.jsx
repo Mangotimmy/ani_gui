@@ -49,7 +49,8 @@ export default function HeroBanner({
     fetch(`/api/anime/${anime.id}/chinese-info?romaji=${encodeURIComponent(romaji)}&native=${encodeURIComponent(native)}&english=${encodeURIComponent(english)}&description=${encodeURIComponent(anime.description || '')}&lang=${targetLang}`)
       .then(r => r.json())
       .then(d => {
-        if (!cancelled && d.success) {
+        // Only the response that names this anime may be painted on it.
+        if (!cancelled && d?.success && (d.id === undefined || d.id === null || String(d.id) === String(anime.id))) {
           setChineseInfo(d);
         }
       })
